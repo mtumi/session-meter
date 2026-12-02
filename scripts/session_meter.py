@@ -192,6 +192,9 @@ def cmd_transcripts(a):
 import re
 import signal
 
+sys.path.insert(0, HERE)
+import always_on  # noqa: E402  the always-on list: sessions never paused or held
+
 FROZEN = os.path.join(RUNS, "frozen.json")
 # Shared with scripts/meter_guard.py (a prompt hook): CHECK exists while a check is in progress,
 # LAST_CHECK records the latest one so a resumed session can be told it was paused.
@@ -278,7 +281,14 @@ def cmd_quiet(a):
         return 1
     if a.action == "resume":
         return do_resume()
+    if a.action == "watchdog":
+        return watchdog()
     found = other_sessions(busy_only=not a.all)
+    keep = always_on.running()
+    if keep:
+        found = [r for r in found if r["pid"] not in keep]
+        print("Left running (always-on): %s" % ", ".join(
+            "%s (process %d)" % (v.get("title") or v.get("session_id") or "?", p) for p, v in sorted(keep.items())))
     if not found:
         print("No other Claude Code sessions are busy right now." if not a.all else "No other Claude Code sessions are running.")
         return 0
@@ -298,8 +308,9 @@ def cmd_quiet(a):
     json.dump({"t": now(), "paused": paused}, open(FROZEN, "w"))
     write_check(started=now(), paused_pids=[x["pid"] for x in paused])
     if paused:
-        # Quiet backstop: they restart by themselves after 90 minutes if nobody runs 'quiet resume'.
-        subprocess.Popen(["sh", "-c", "sleep 5400; kill -CONT %s 2>/dev/null" % " ".join(str(x["pid"]) for x in paused)],
+        # Backstop: a detached watchdog restarts them as soon as the check is over, the run that owns
+        # it has died, or 90 minutes have passed, even if nobody runs 'quiet resume'.
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "quiet", "watchdog"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     notify("Paused %d Claude Code session(s) for a meter check. They resume by themselves when it ends "
            "when the meter check ends. Anything you type in them waits until then." % len(paused))
@@ -327,17 +338,44 @@ def finish_check(paused=None, discarded=False):
     json.dump(rec, open(LAST_CHECK, "w"))
 
 
+WATCH_EVERY = 15        # seconds between watchdog checks
+PAUSE_MAX = 90 * 60     # paused sessions never stay paused longer than this
+NO_RUN_MAX = 20 * 60    # a pause with no run attached is over after this (same rule as meter_guard.py)
+
+
+def watchdog():
+    """Detached from 'quiet pause': resume the paused sessions when the check is over, when the run that
+    owns it has died (crash or kill), when it has had no run for NO_RUN_MAX, or after PAUSE_MAX."""
+    t0 = time.time()
+    while os.path.exists(FROZEN):
+        try:
+            d = json.load(open(CHECK)) if os.path.exists(CHECK) else None
+        except ValueError:
+            d = {}
+        pid = (d or {}).get("run_pid")
+        over = (d is None or (pid and not always_on.alive(pid))
+                or (not pid and time.time() - t0 > NO_RUN_MAX) or time.time() - t0 > PAUSE_MAX)
+        if over:
+            return do_resume()
+        time.sleep(WATCH_EVERY)
+    return 0
+
+
 def do_resume():
     if not os.path.exists(FROZEN):
         print("No sessions are paused.")
         return 0
-    paused = json.load(open(FROZEN))["paused"]
+    try:
+        paused = json.load(open(FROZEN))["paused"]
+        os.remove(FROZEN)  # whoever removes it does the resume; a second caller finds nothing to do
+    except (OSError, ValueError, KeyError):
+        print("No sessions are paused.")
+        return 0
     for x in paused:
         try:
             os.kill(x["pid"], signal.SIGCONT)
         except OSError:
             pass
-    os.remove(FROZEN)
     finish_check(paused=[x["pid"] for x in paused])
     notify("Meter check over. %d paused Claude Code session(s) are running again." % len(paused))
     print("Restarted %d session(s):" % len(paused))
@@ -379,8 +417,9 @@ def cmd_estimate(a):
         print("Several models measured (%s); pass --model." % ", ".join(sorted(by_model)))
         return 1
     pts = a.cost_usd * c["points_per_usd"]
-    print("About %.1f%% of the 5-hour session on %s (rough; measured %s on %s)." % (
-        pts, c.get("model", "an unrecorded model"), c["date"], c.get("plan") or "unknown plan"))
+    print("About %.1f%% of the 5-hour session on %s (rough; measured %s on %s%s)." % (
+        pts, c.get("model", "an unrecorded model"), c["date"], c.get("plan") or "unknown plan",
+        "; that measurement was approximate: " + c["approximate_why"] if c.get("approximate") else ""))
     return 0
 
 
@@ -496,6 +535,7 @@ def cmd_run(a):
                     eta=datetime.fromtimestamp(time.time() + typ_min * 60, timezone.utc).isoformat(timespec="seconds"),
                     eta_latest=datetime.fromtimestamp(time.time() + max_min * 60, timezone.utc).isoformat(timespec="seconds"))
     discarded = {"yes": False}
+    run_t0 = datetime.now(timezone.utc)
 
     def on_term(signum, frame):
         discarded["yes"] = True
@@ -557,11 +597,12 @@ def cmd_run(a):
         if discarded["yes"]:
             append(a.run, {"type": "discarded", "t": now(), "note": "discarded from the prompt guard (chose to work instead)"})
             print("Check discarded from the prompt guard. Do not use this run.", flush=True)
-        try:
-            pending_resume = bool(json.load(open(CHECK)).get("paused_pids"))
-        except (OSError, ValueError):
-            pending_resume = False
-        if not pending_resume:  # nothing paused: clear the marker now; otherwise 'quiet resume' does it
+        note_always_on(a.run, run_t0)
+        if os.path.exists(FROZEN):  # the check is over: restart the sessions it paused, now
+            if discarded["yes"]:
+                write_check(discarded=True)
+            do_resume()
+        else:
             finish_check(paused=[], discarded=discarded["yes"])
     print("Points used in all: %g (start %g%%, end %g%%)%s." % (
         st["max"] - start, start, st["max"], ("; %d job error(s)" % st["errors"]) if st["errors"] else ""), flush=True)
@@ -570,6 +611,38 @@ def cmd_run(a):
     f = F(); f.run = a.run
     cmd_fit(f)
     return 0
+
+
+def note_always_on(run, t0):
+    """Record whether always-on sessions (never paused) took turns during the run. Their usage lands on the
+    same meter, so a run where they did is marked approximate; one where they sat idle is not."""
+    try:
+        live = always_on.running()
+    except Exception as ex:  # noqa: BLE001
+        live, err = {}, str(ex)
+    else:
+        err = None
+    if not live and not err:
+        return
+    t1 = datetime.now(timezone.utc)
+    sessions, turns, unknown = [], 0, False
+    for pid, v in sorted(live.items()):
+        n = always_on.turns_between(v.get("transcript_path"), t0, t1)
+        if n is None:
+            unknown = True
+        else:
+            turns += n
+        sessions.append({"pid": pid, "session_id": v.get("session_id"), "title": v.get("title"), "turns": n})
+    approx = bool(err) or unknown or turns > 0
+    append(run, {"type": "always_on", "t": now(), "sessions": sessions, "turns": turns, "approximate": approx,
+                 "note": err or ("turn count unknown for at least one session" if unknown else None)})
+    if approx:
+        print("Approximate: always-on session(s) %s were running and %s during the run, on the same meter." % (
+            ", ".join(x["title"] or x["session_id"] or "?" for x in sessions),
+            "took %d turn(s)" % turns if not unknown else "may have taken turns"), flush=True)
+    else:
+        print("Always-on session(s) %s were running but took no turns during the run; reading not affected." %
+              ", ".join(x["title"] or x["session_id"] or "?" for x in sessions), flush=True)
 
 
 # ── fit ──────────────────────────────────────────────────────────────────────────────────────
@@ -700,6 +773,13 @@ def cmd_fit(a):
                "cost_usd_per_point": round(overall, 4), "points_per_usd": round(1.0 / overall, 3),
                "by_mix": dict((m, round(v, 4)) for m, v in means.items()),
                "note": "Cost is the dollar figure the headless run reports. Not corrected for the measuring session's own turns."}
+        ao = [r for r in recs if r["type"] == "always_on" and r.get("approximate")]
+        if ao:
+            cal["approximate"] = True
+            cal["approximate_why"] = "always-on session(s) %s took %s turn(s) during the run (not paused, not subtracted)" % (
+                ", ".join(x.get("title") or x.get("session_id") or "?" for x in ao[-1]["sessions"]),
+                ao[-1]["turns"] if ao[-1].get("note") is None else "an unknown number of")
+            problems.append("APPROXIMATE: " + cal["approximate_why"])
         # A figure is only good for the model it was measured on, so keep one per model.
         by_model = load_calibration()
         by_model[model] = cal
@@ -750,7 +830,7 @@ def main():
     s = sub.add_parser("transcripts"); s.add_argument("--since", required=True)
     s.add_argument("--until", required=True); s.set_defaults(f=cmd_transcripts)
     s = sub.add_parser("quiet", help="pause other Claude Code sessions, or restart them")
-    s.add_argument("action", choices=["pause", "resume"])
+    s.add_argument("action", choices=["pause", "resume", "watchdog"])
     s.add_argument("--yes", action="store_true", help="skip the question (ask the user in chat first)")
     s.add_argument("--all", action="store_true", help="also pause idle sessions (not normally needed)")
     s.set_defaults(f=cmd_quiet)

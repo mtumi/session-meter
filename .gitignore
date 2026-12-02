@@ -1,2 +1,3 @@
 runs/calibration.json
 runs/frozen.json
+__pycache__/

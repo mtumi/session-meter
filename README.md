@@ -50,13 +50,38 @@ cp -R session-meter ~/.claude/skills/session-meter
 
 Then ask Claude to run the session-meter skill.
 
+**The prompt guard (optional, Mac and Linux)**
+
+`scripts/meter_guard.py` holds prompts sent to other sessions while a check runs, so they don't land on the meter, and lets each one through by itself when the check ends. Add it to `~/.claude/settings.json` under `UserPromptSubmit`, with a timeout longer than its 90-minute limit:
+
+```json
+{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command",
+  "command": "python3 ~/.claude/skills/session-meter/scripts/meter_guard.py", "timeout": 5700}]}]}}
+```
+
+Without the `timeout`, Claude Code's default (60 seconds) cuts the hold short and the prompt goes through early, during the check.
+
+**Always-on sessions**
+
+Some sessions must never be paused, such as one that relays messages or re-arms a watcher on a timer. List them in `~/.claude/session-meter-config.json`, by session name (the name set with `/rename`, any letter case) or session id:
+
+```json
+{"always_on": ["Session relay"]}
+```
+
+A listed session is never paused and its prompts are never held. Pausing works on processes, so the guard notes the process of a listed session each time it takes a prompt; a listed session that hasn't taken a prompt since you added it may still be paused once (it restarts with the others when the check ends).
+
 ## Questions
 
 **Does it use my meter?** Yes. That is the point. A run uses about 2 points: up to one point to reach the starting gun, then one point measured. Once 3 points are used it starts no new jobs; the few already running finish, a small fraction of a point.
 
 **Do I need to run it for each model I use (Sonnet, Opus and so on)?** Yes. Each model uses the meter at a different rate, so a figure measured on one doesn't apply to another. The skill keeps a separate figure for each.
 
-**Can I leave other work running?** No, it will temporarily pause any running sessions and auto-resume them afterwards. If you want to interrupt it, you can, and it will just discard that test run.
+**Can I leave other work running?** No, it will temporarily pause any running sessions and auto-resume them afterwards, except the always-on ones you list (see Install). A prompt sent to a session during a check waits and goes through by itself when the check ends; there is nothing to answer. To interrupt the check instead, press Esc in that session and send `1`: the run is discarded and everything resumes.
+
+**What if a check crashes or is killed?** Nothing stays stuck. A watchdog started with the pause restarts paused sessions within about 15 seconds of the run dying, and in any case after 90 minutes. A held prompt goes through as soon as the run is gone, when the check is 15 minutes past its own latest expected end, or after 90 minutes.
+
+**Do always-on sessions spoil the reading?** Only if they work during the run. Their turns aren't subtracted; instead the run checks their transcripts afterwards. If one took any turns during the run, the result is saved and marked approximate, with the reason, and estimates made from it say so. If they sat idle, the reading stands as clean.
 
 **How reliable is the number?** Based on limited initial testing, runs on the same plan and kind of work have landed within about 15% of each other, so one run gives a fair figure and three or four give a solid one. It's quick to run, but Anthropic can change how usage is counted at any time, so you may want to schedule it to run regularly, and especially if a result seems off (see Notes on use).
 
@@ -85,6 +110,13 @@ Rerun it after changing plan, after a Claude Code update, and whenever an estima
 Anthropic has made the session drain faster on weekdays from 8am to 2pm Eastern (5am to 11am Pacific), and says that no longer applies to Claude Code on Pro and Max. To check your account, run it once in that window and once outside it, and compare.
 
 ## Changes
+
+**v0.2.2, 2026-12-02**
+
+- A prompt sent during a check now waits and goes through by itself when the check ends, instead of being stopped with a question that needed an answer. This had left a session that re-arms a watcher stuck all night.
+- The run restarts the sessions it paused as soon as it ends, instead of waiting for `quiet resume`. A watchdog does the same within about 15 seconds if the run crashes or is killed; 90 minutes is the outer limit for both pauses and held prompts.
+- Always-on sessions: listed in `~/.claude/session-meter-config.json`, never paused or held. A run during which one of them took turns is marked approximate.
+- Install now shows the prompt guard's settings entry, with the timeout it needs.
 
 **v0.2.1, 2026-11-24**
 
@@ -120,6 +152,7 @@ As of 2026-11-24, on a Max plan. The test jobs are short and output-heavy, on So
 - **Run replayed on recorded replies:** found the same point as a count by hand.
 - **Spending cap, and replies with no usage figure:** both stop the run as they should, on made-up readings.
 - **Prompt guard:** on during the real run and cleared afterwards. Both replies, discarding a run and the time shown were checked against a simulated run.
+- **Holding and releasing prompts, always-on sessions, crash recovery (v0.2.2):** checked on 2026-12-02 on Linux with stand-in sessions and a stand-in `claude -p` that reports a rising meter, running the real pause, run, guard and fit code. A held prompt went through within 5 seconds of the run ending; an always-on session was neither paused nor held; the paused session restarted when the run ended; after `kill -9` of the run, the held prompt went through and the paused session restarted within 7 seconds; a check stuck past its latest end released prompts at once; the run was marked approximate when the always-on session took a turn.
 - **Pausing other sessions:** 33 sessions paused and all resumed on 2026-11-18; a busy session paused and resumed during a run on 2026-11-23.
 - **Per-point calculation:** recovered a known figure within a few percent, on made-up data.
 - **Earlier runs read through `/usage`** (2026-11-18 by hand, 2026-11-23 automatic): about 47,000 to 49,000 output tokens per point on 2026-11-23, in line with the live figures. Their 2-point steps were the `/usage` delay.
@@ -129,6 +162,7 @@ As of 2026-11-24, on a Max plan. The test jobs are short and output-heavy, on So
 
 - Peak hours: no clean peak-hour run yet.
 - `scripts/peak_run.sh`, the one-line start for a run by hand.
+- The v0.2.2 hold inside real Claude Code: that Claude Code honours the guard's long timeout, and what Esc does to a prompt being held.
 - Other models and kinds of work. Bigger models use more meter per token (Fable most, then Opus, Sonnet, Haiku), so a point is fewer tokens on Opus than on Sonnet; how many fewer isn't measured. Nor is work that mostly rereads a long context.
 - Running jobs one at a time. Every run so far ran 4 at once; the same work done one after another might use the meter differently.
 - Other plans, Windows, Linux.
