@@ -492,6 +492,28 @@ def cmd_run(a):
                    "workers": a.workers, "note": a.note,
                    "claude_version": subprocess.run(["claude", "--version"], capture_output=True, text=True).stdout.strip(),
                    "local_time": datetime.now().astimezone().isoformat(timespec="seconds")})
+    if not a.no_guard:
+        # Attach this run to the check from the start, so that if it dies during the pilot job the guard
+        # releases held prompts and the watchdog restarts paused sessions within seconds, not 20 minutes.
+        cur = {}
+        if os.path.exists(CHECK):
+            try:
+                cur = json.load(open(CHECK))
+            except ValueError:
+                pass
+        write_check(run_pid=os.getpid(), run=a.run, started=cur.get("started") or now())
+
+    def end_early(msg):
+        # The run stops before measuring: end the check now, release held prompts, restart paused sessions.
+        print(msg, flush=True)
+        append(a.run, {"type": "discarded", "t": now(), "note": "stopped before measuring: " + msg})
+        if os.path.exists(FROZEN):
+            write_check(discarded=True)
+            do_resume()
+        elif os.path.exists(CHECK):
+            finish_check(paused=[], discarded=True)
+        return 1
+
     print("Measuring. First a pilot job to read the meter and estimate the time.", flush=True)
     tp = time.time()
     pj = one_job(a)
@@ -499,18 +521,15 @@ def cmd_run(a):
     jsecs = max(1.0, time.time() - tp)
     jcost = pj.get("cost_usd") or 0.0
     if pj.get("error") or not jcost:
-        print("Pilot job failed:", pj.get("error"))
-        return 1
+        return end_early("Pilot job failed: %s" % pj.get("error"))
     if pj.get("meter") is None:
-        print("The reply carried no usage figure (this happens off a Claude subscription). "
-              "Use the manual 'read' and 'job' commands instead.")
-        return 1
+        return end_early("The reply carried no usage figure (this happens off a Claude subscription). "
+                         "Use the manual 'read' and 'job' commands instead.")
     start = pj["meter"]
     append(a.run, {"type": "meter", "t": pj["t_end"], "five_hour": start, "note": "start (reply)"})
     if start + a.max_points > 100:
-        print("The session is at %g%%, too close to its limit for a run that may spend up to %d points. "
-              "Try after the reset." % (start, a.max_points), flush=True)
-        return 1
+        return end_early("The session is at %g%%, too close to its limit for a run that may spend up to %d points. "
+                         "Try after the reset." % (start, a.max_points))
     rate = a.workers * jcost / jsecs  # dollars of reported cost per second, all workers together
     # Cost of one point for the estimate: the last measured figure if there is one, else the guess.
     per_pt, basis = a.expect_usd_per_point, "a guess; nothing measured yet"

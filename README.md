@@ -111,6 +111,11 @@ Anthropic has made the session drain faster on weekdays from 8am to 2pm Eastern 
 
 ## Changes
 
+**v0.2.3, 2026-12-03**
+
+- A run that stops before it starts measuring (its first job fails, the meter can't be read, or the session is too close to its limit) now ends the check at once: held prompts go through and paused sessions restart. Before, they waited for the 20-minute backstop.
+- A run that dies during its first job is now noticed within seconds, the same as one that dies later.
+
 **v0.2.2, 2026-12-02**
 
 - A prompt sent during a check now waits and goes through by itself when the check ends, instead of being stopped with a question that needed an answer. This had left a session that re-arms a watcher stuck all night.
