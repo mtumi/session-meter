@@ -43,6 +43,16 @@ Run jobs one at a time. Name the model in full; the script refuses to trust a re
 ## Report
 Say the date, the plan, the mode, how many intervals, the cost of one point per kind of work, the steadiness, and what the numbers cannot tell (other devices, rule changes). Weights are true only for the date and plan measured.
 
+## Checking estimates after the fact
+The meter is account-wide, so every check accounts for what else ran. Each Claude Code session on this machine logs tokens per reply in its transcript; `prices` fits list dollars per million tokens per model from the recorded headless jobs (`runs/prices.json`), and `window --since --until` turns that into points and dollars per session for any span, so you can see which sessions were running and how much each used. Phone, web, voice and other computers keep no transcript here; whatever the meter moved beyond what the transcripts explain shows as "unseen".
+
+- **Before work you size:** log the guess, with the meter reading from `mcp__ccd_session_mgmt__get_usage` if you have it: `session_meter.py guess --label "<what>" --points <N> --five-hour <now> --session <transcript session id or words from its first prompt>`.
+- **After it:** read the meter again and run `session_meter.py check --label "<what>" --five-hour-end <now>`. It lists every session active in the window with its points, shares the meter's move out by those shares, and prints the guess's error. A window that crosses a 5-hour reset is refused; one under 3 points is logged but left out of the summary (whole-percent rounding).
+- **Runs that log meter start and end** (the job list's `runs/joblist_meter_log.jsonl`): `session_meter.py backcheck --log <file> --prefix joblist` checks each new one.
+- **Summary:** `session_meter.py accuracy` gives the conversion error (transcript dollars through the calibration vs the meter), points per dollar on real work, and the error of logged guesses.
+
+First back-check, 2026-12-06, four job list runs (92 points): the calibration overstated the meter by 44% to 66% (median 53%). Real work came to 0.64 points per dollar against 0.85 to 0.88 for Opus and Sonnet in the headless calibration. When giving a percent of the session for long agent work, give the calibrated figure and say the back-checks put real work about a third lower, until more checks settle it.
+
 ## After calibrating: talk in percent of the session
 Once `runs/calibration.json` exists, whenever you estimate how big or costly a piece of work is (in tokens, time, dollars or number of calls), also give it as a rough percent of the 5-hour session, for the rest of the conversation and in later ones while the calibration is still current: "this will use about 6% of your 5-hour session". Get the number with `session_meter.py estimate --model <the model doing the work> --cost-usd <dollar figure from the job report or the plan>`. If that model has no figure yet, say so and offer to measure it; never borrow another model's figure. Say "about" and give a range when the estimate is loose. Say the calibration date and plan when it matters, and recommend re-measuring if the plan or the rules may have changed.
 

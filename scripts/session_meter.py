@@ -14,6 +14,12 @@ Subcommands (all write to one records file per run, runs/<run>.jsonl):
   run          measure automatically (parallel jobs, meter polled by the script, progress shown)
   estimate     turn a job's reported dollar cost into percent of the 5-hour session
   fit          find the ticks and report the cost of one point, with a steadiness check
+  prices       fit dollars per million tokens per model from the recorded jobs
+  window       points and dollars per session between two times (who else was running)
+  guess        log a guess before the work
+  check        after the work: the meter's move, each session's share, the guess's error
+  backcheck    check every run in a log that recorded meter start and end
+  accuracy     summary of all checks
 
 Standard library only. Python 3.8 or newer.
 """
@@ -185,6 +191,336 @@ def cmd_transcripts(a):
     print("Only logged Claude Code sessions on this machine are counted. Phone, web, voice,\n"
           "other computers and headless runs that keep no transcript are not.", file=sys.stderr)
 
+
+
+# ── accuracy: cost per session over a time window, logged guesses, checks after the fact ─────
+#
+# The meter is account-wide, so a check has to know what else ran. Every Claude Code session on
+# this machine keeps a transcript with token counts per reply; priced per model, those give each
+# session's share of a window. Phone, web, voice and other computers keep no transcript here: the
+# gap between the meter's move and what the transcripts explain is reported as "unseen".
+
+PRICES = os.path.join(RUNS, "prices.json")
+PREDICTIONS = os.path.join(RUNS, "predictions.jsonl")
+CHECKS = os.path.join(RUNS, "checks.jsonl")
+PCATS = ["input", "cache_write_5m", "cache_write_1h", "cache_read", "output"]
+SMALL_POINTS = 3  # below this the whole-percent meter is mostly rounding
+
+
+def job_rows():
+    """(model, [tokens per million by PCATS], list dollar cost) for every recorded headless job."""
+    out = []
+    for fp in glob.glob(os.path.join(RUNS, "*.jsonl")):
+        for line in open(fp):
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get("type") != "job":
+                continue
+            for m, u in (d.get("models") or {}).items():
+                c = u.get("costUSD")
+                if not c:
+                    continue
+                w5 = u.get("cacheCreationEphemeral5mInputTokens")
+                w1 = u.get("cacheCreationEphemeral1hInputTokens")
+                if w5 is None and w1 is None:  # older records: write type not split; headless used 5-minute
+                    w5 = u.get("cacheCreationInputTokens", 0)
+                out.append((model_key(m), [u.get("inputTokens", 0) / 1e6, (w5 or 0) / 1e6, (w1 or 0) / 1e6,
+                                           u.get("cacheReadInputTokens", 0) / 1e6, u.get("outputTokens", 0) / 1e6], c))
+    return out
+
+
+def cmd_prices(a):
+    """Fit dollars per million tokens per model from the job records (the list costs Claude Code reports)."""
+    by = {}
+    for m, x, c in job_rows():
+        by.setdefault(m, []).append((x, c))
+    res = {}
+    for m, rows in sorted(by.items()):
+        # Fit only categories the records actually exercise; the rest follow the usual ratios to a
+        # one-hour cache write (input half of it, five-minute write 0.625 of it).
+        used = [i for i in range(len(PCATS)) if sum(r[0][i] for r in rows) > 0.01]
+        if len(rows) < 10 or 4 not in used or not (1 in used or 2 in used):
+            continue
+        p = solve([[r[0][i] for i in used] for r in rows], [r[1] for r in rows])
+        price = dict((PCATS[i], round(v, 4)) for i, v in zip(used, p))
+        if "cache_write_1h" not in price:
+            price["cache_write_1h"] = price["cache_write_5m"] / 0.625
+        price.setdefault("input", price["cache_write_1h"] / 2)
+        if price["input"] < price["cache_write_1h"] / 4:
+            price["input"] = price["cache_write_1h"] / 2
+        price.setdefault("cache_write_5m", price["cache_write_1h"] * 0.625)
+        if price.get("cache_write_5m", 0) <= 0:
+            price["cache_write_5m"] = price["cache_write_1h"] * 0.625
+        price.setdefault("cache_read", price["cache_write_1h"] / 20)
+        errs = sorted(abs(sum(price[k] * v for k, v in zip(PCATS, r[0])) - r[1]) / r[1] for r in rows)
+        price.update({"jobs": len(rows), "median_error": round(errs[len(errs) // 2], 4),
+                      "fitted": [PCATS[i] for i in used]})
+        res[m] = price
+    json.dump({"date": now()[:10], "by_model": res}, open(PRICES, "w"), indent=1)
+    for m, p in res.items():
+        print("%-20s %s  (%d jobs, median error %.1f%%)" % (
+            m, ", ".join("%s $%.3f" % (k, p[k]) for k in PCATS), p["jobs"], 100 * p["median_error"]))
+    return 0
+
+
+def load_prices():
+    try:
+        return json.load(open(PRICES))["by_model"]
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+def first_prompt(fp):
+    try:
+        with open(fp) as f:
+            for line in f:
+                if '"type":"user"' not in line.replace(" ", ""):
+                    continue
+                d = json.loads(line)
+                c = (d.get("message") or {}).get("content")
+                if isinstance(c, list):
+                    c = " ".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text")
+                if isinstance(c, str) and c.strip() and not c.lstrip().startswith("<"):
+                    return " ".join(c.split())[:70]
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def window_costs(since, until):
+    """Per session: requests, tokens and list dollars from transcripts between two times."""
+    lo, hi = parse_t(since), parse_t(until)
+    prices, cal = load_prices(), load_calibration()
+    seen, sessions = set(), {}
+    files = glob.glob(os.path.expanduser("~/.claude/projects/**/*.jsonl"), recursive=True)
+    for fp in files:
+        try:
+            if datetime.fromtimestamp(os.path.getmtime(fp), timezone.utc) < lo:
+                continue
+            f = open(fp)
+        except OSError:
+            continue
+        with f:
+            for line in f:
+                if '"usage"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                    m = d.get("message") or {}
+                    u = m.get("usage")
+                    ts = d.get("timestamp")
+                    if not u or not ts or m.get("model") == "<synthetic>":
+                        continue
+                    if not (lo <= parse_t(ts) <= hi):
+                        continue
+                    key = (m.get("id"), d.get("requestId"))
+                    if key != (None, None) and key in seen:
+                        continue
+                    seen.add(key)
+                except (ValueError, TypeError):
+                    continue
+                sid = d.get("sessionId") or os.path.basename(fp)[:-6]
+                s = sessions.setdefault(sid, {"session": sid, "cwd": d.get("cwd"), "file": fp, "requests": 0,
+                                              "usd": 0.0, "points": 0.0, "unpriced": 0, "by_model": {}})
+                if not d.get("isSidechain") and s["file"] != fp and os.path.basename(fp)[:-6] == sid:
+                    s["file"] = fp
+                mk = model_key(m.get("model"))
+                cw = u.get("cache_creation") or {}
+                w1 = cw.get("ephemeral_1h_input_tokens")
+                w5 = cw.get("ephemeral_5m_input_tokens")
+                if w1 is None and w5 is None:
+                    w5, w1 = u.get("cache_creation_input_tokens", 0), 0
+                toks = {"input": u.get("input_tokens", 0), "cache_write_5m": w5 or 0, "cache_write_1h": w1 or 0,
+                        "cache_read": u.get("cache_read_input_tokens", 0), "output": u.get("output_tokens", 0)}
+                s["requests"] += 1
+                bm = s["by_model"].setdefault(mk, {"requests": 0, "usd": 0.0})
+                bm["requests"] += 1
+                p = prices.get(mk)
+                if not p:
+                    s["unpriced"] += 1
+                    continue
+                usd = sum(p[k] * toks[k] for k in PCATS) / 1e6
+                s["usd"] += usd
+                bm["usd"] += usd
+                c = cal.get(mk)
+                if c:
+                    s["points"] += usd * c["points_per_usd"]
+                else:
+                    s["unpriced"] += 1
+    for s in sessions.values():
+        s["prompt"] = first_prompt(s["file"])
+        s["usd"], s["points"] = round(s["usd"], 3), round(s["points"], 2)
+        for bm in s["by_model"].values():
+            bm["usd"] = round(bm["usd"], 3)
+    return sorted(sessions.values(), key=lambda s: -s["points"])
+
+
+def print_window(rows, target=None):
+    for s in rows:
+        mark = "*" if target and (target in s["session"] or target in (s["prompt"] or "")) else " "
+        print("%s %6.2f pts  $%7.2f  %4d req  %s  %s%s" % (
+            mark, s["points"], s["usd"], s["requests"], s["session"][:8], (s["prompt"] or s["cwd"] or "")[:60],
+            "  (%d replies unpriced)" % s["unpriced"] if s["unpriced"] else ""))
+
+
+def cmd_window(a):
+    rows = window_costs(a.since, a.until)
+    if a.json:
+        print(json.dumps(rows, indent=1))
+        return 0
+    print_window(rows, a.session)
+    print("Total explained by transcripts on this machine: %.1f points" % sum(s["points"] for s in rows))
+    return 0
+
+
+def cmd_guess(a):
+    """Log a guess before the work, so it can be checked afterwards."""
+    rec = {"label": a.label, "t": now(), "points": a.points, "model": a.model, "session": a.session,
+           "five_hour_start": a.five_hour, "note": a.note}
+    with open(PREDICTIONS, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    print("Logged guess %r: %.1f points%s." % (a.label, a.points,
+          ", meter at %s%%" % a.five_hour if a.five_hour is not None else ""))
+    return 0
+
+
+def find_guess(label):
+    try:
+        rows = [json.loads(l) for l in open(PREDICTIONS) if l.strip()]
+    except OSError:
+        return None
+    rows = [r for r in rows if r["label"] == label]
+    return rows[-1] if rows else None
+
+
+def check_window(label, since, until, m0, m1, session=None, guess_points=None, source=None):
+    rows = window_costs(since, until)
+    moved = m1 - m0
+    total = sum(s["points"] for s in rows)
+    mine = [s for s in rows if session and (session in s["session"] or session in (s["prompt"] or ""))]
+    mine_pts = sum(s["points"] for s in mine)
+    others = [s for s in rows if s not in mine and s["points"] >= 0.1]
+    unseen = moved - total
+    # Attribute the meter's move by each session's share of what the transcripts explain.
+    attributed = moved * mine_pts / total if (session and total > 0) else None
+    rec = {"label": label, "checked": now(), "since": since, "until": until, "source": source,
+           "meter_start": m0, "meter_end": m1, "meter_moved": moved,
+           "transcripts_points": round(total, 2), "unseen_points": round(unseen, 2),
+           "transcripts_usd": round(sum(s["usd"] for s in rows), 2),
+           "usd_by_model": dict((mk, round(sum(s["by_model"].get(mk, {}).get("usd", 0) for s in rows), 2))
+                                for mk in set(k for s in rows for k in s["by_model"])),
+           "conversion_error": round((total - moved) / moved, 3) if moved > 0 else None,
+           "session": session, "session_points": round(mine_pts, 2) if session else None,
+           "session_attributed": round(attributed, 2) if attributed is not None else None,
+           "others": [{"session": s["session"][:8], "points": s["points"], "prompt": s["prompt"]} for s in others][:12],
+           "guess_points": guess_points,
+           "guess_error": round((guess_points - attributed) / attributed, 3)
+                          if (guess_points is not None and attributed) else None,
+           "small": moved < SMALL_POINTS, "reset_crossed": m1 < m0}
+    return rec, rows
+
+
+def report_check(rec, rows):
+    print("%s: meter %s -> %s (%s points), %s to %s" % (rec["label"], rec["meter_start"], rec["meter_end"],
+          rec["meter_moved"], rec["since"], rec["until"]))
+    if rec["reset_crossed"]:
+        print("The meter went down: a 5-hour reset fell inside the window. Not usable as a check.")
+        return
+    print_window([s for s in rows if s["points"] >= 0.1], rec["session"])
+    print("Transcripts explain %.1f points; the meter moved %s; unseen (phone, web, voice, other computers, "
+          "or calibration error): %.1f." % (rec["transcripts_points"], rec["meter_moved"], rec["unseen_points"]))
+    if rec["conversion_error"] is not None:
+        print("Conversion error (transcripts vs meter): %+.0f%%" % (100 * rec["conversion_error"]))
+    if rec["session"]:
+        print("Target session: %.1f points from its transcript, %.1f after sharing out the meter's move; "
+              "%d other sessions used at least 0.1 points." % (rec["session_points"], rec["session_attributed"] or 0,
+                                                               len(rec["others"])))
+    if rec["guess_points"] is not None:
+        print("Guess was %.1f points; error %s." % (rec["guess_points"],
+              "%+.0f%%" % (100 * rec["guess_error"]) if rec["guess_error"] is not None else "not computable"))
+    if rec["small"]:
+        print("Under %d points: mostly rounding on a whole-percent meter. Logged, left out of the summary." % SMALL_POINTS)
+
+
+def cmd_check(a):
+    g = find_guess(a.label) if a.label else None
+    since = a.since or (g and g["t"])
+    until = a.until or now()
+    m0 = a.five_hour_start if a.five_hour_start is not None else (g and g.get("five_hour_start"))
+    if since is None or m0 is None:
+        print("Need --since and --five-hour-start (or a logged guess with --five-hour).")
+        return 1
+    rec, rows = check_window(a.label, since, until, m0, a.five_hour_end, a.session or (g and g.get("session")),
+                             g["points"] if g else None, "check")
+    report_check(rec, rows)
+    if not rec["reset_crossed"]:
+        with open(CHECKS, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+    return 0
+
+
+def cmd_backcheck(a):
+    """Check each run in a log with start, end, meter_start and meter_end (the job list's meter log)."""
+    done = set()
+    try:
+        done = set(json.loads(l)["label"] for l in open(CHECKS) if l.strip())
+    except OSError:
+        pass
+    n = 0
+    for line in open(os.path.expanduser(a.log)):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not all(d.get(k) is not None for k in ("start", "end", "meter_start", "meter_end")):
+            continue
+        label = "%s %s %s" % (a.prefix, d.get("date"), d.get("run"))
+        if label in done and not a.redo:
+            continue
+        rec, rows = check_window(label, d["start"], d["end"], d["meter_start"], d["meter_end"],
+                                 a.session, None, a.log)
+        report_check(rec, rows)
+        print()
+        if not rec["reset_crossed"]:
+            with open(CHECKS, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+            n += 1
+    print("%d runs checked." % n)
+    return 0
+
+
+def cmd_accuracy(a):
+    try:
+        rows = [json.loads(l) for l in open(CHECKS) if l.strip()]
+    except OSError:
+        print("No checks yet.")
+        return 0
+    use = [r for r in rows if not r["small"] and not r["reset_crossed"] and r["conversion_error"] is not None]
+    print("%d checks, %d usable (%d under %d points or across a reset left out)." % (
+        len(rows), len(use), len(rows) - len(use), SMALL_POINTS))
+    if use:
+        ce = sorted(r["conversion_error"] for r in use)
+        print("Conversion (transcript dollars to points vs the meter): median %+.0f%%, range %+.0f%% to %+.0f%%." % (
+            100 * ce[len(ce) // 2], 100 * ce[0], 100 * ce[-1]))
+    real = [r for r in use if r.get("transcripts_usd")]
+    if real:
+        pts, usd = sum(r["meter_moved"] for r in real), sum(r["transcripts_usd"] for r in real)
+        print("Real work: %.0f meter points over $%.2f of transcript cost = %.3f points per dollar, all models "
+              "mixed (calibration, headless output-fast: %s)." % (pts, usd, pts / usd, ", ".join(
+                  "%s %.3f" % (m, c["points_per_usd"]) for m, c in sorted(load_calibration().items()))))
+    gs = sorted(r["guess_error"] for r in use if r.get("guess_error") is not None)
+    if gs:
+        print("Guesses made before the work: %d, median error %+.0f%%, range %+.0f%% to %+.0f%%." % (
+            len(gs), 100 * gs[len(gs) // 2], 100 * gs[0], 100 * gs[-1]))
+    else:
+        print("No checked guesses yet.")
+    for r in rows[-a.last:]:
+        print("  %-28s moved %3s  explained %5.1f  unseen %5.1f%s" % (
+            r["label"][:28], r["meter_moved"], r["transcripts_points"], r["unseen_points"],
+            "  guess %+.0f%%" % (100 * r["guess_error"]) if r.get("guess_error") is not None else ""))
+    return 0
 
 
 # ── quiet: pause other Claude Code sessions for the measurement ─────────────────────────────
@@ -868,6 +1204,27 @@ def main():
     s.add_argument("--cost-usd", type=float, required=True)
     s.add_argument("--model", help="full model id; each model has its own figure"); s.set_defaults(f=cmd_estimate)
     s = sub.add_parser("fit"); s.add_argument("--run", required=True); s.set_defaults(f=cmd_fit)
+    s = sub.add_parser("prices", help="fit dollars per million tokens per model from the recorded jobs")
+    s.set_defaults(f=cmd_prices)
+    s = sub.add_parser("window", help="cost and points per session between two times, from transcripts")
+    s.add_argument("--since", required=True); s.add_argument("--until", required=True)
+    s.add_argument("--session", help="mark this session (id or words from its first prompt)")
+    s.add_argument("--json", action="store_true"); s.set_defaults(f=cmd_window)
+    s = sub.add_parser("guess", help="log a guess before the work, to check afterwards")
+    s.add_argument("--label", required=True); s.add_argument("--points", type=float, required=True)
+    s.add_argument("--five-hour", type=float, help="the meter now, if known")
+    s.add_argument("--session", help="session doing the work (id or words from its first prompt)")
+    s.add_argument("--model"); s.add_argument("--note"); s.set_defaults(f=cmd_guess)
+    s = sub.add_parser("check", help="after the work: meter move vs what each session used, and the guess's error")
+    s.add_argument("--label"); s.add_argument("--since"); s.add_argument("--until")
+    s.add_argument("--five-hour-start", type=float); s.add_argument("--five-hour-end", type=float, required=True)
+    s.add_argument("--session"); s.set_defaults(f=cmd_check)
+    s = sub.add_parser("backcheck", help="check every run in a log that has start, end, meter_start, meter_end")
+    s.add_argument("--log", required=True); s.add_argument("--prefix", default="log")
+    s.add_argument("--session", help="the session whose share to report (id or words from its first prompt)")
+    s.add_argument("--redo", action="store_true"); s.set_defaults(f=cmd_backcheck)
+    s = sub.add_parser("accuracy", help="summary of all checks")
+    s.add_argument("--last", type=int, default=10); s.set_defaults(f=cmd_accuracy)
     a = ap.parse_args()
     sys.exit(a.f(a) or 0)
 
