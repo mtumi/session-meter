@@ -1,0 +1,61 @@
+{
+ "date": "2026-12-06",
+ "by_model": {
+  "claude-fable-5-2": {
+   "cache_write_1h": 16.9765,
+   "cache_read": 1.1728,
+   "output": 35.8824,
+   "input": 8.48825,
+   "cache_write_5m": 10.610312500000001,
+   "jobs": 27,
+   "median_error": 0.001,
+   "fitted": [
+    "cache_write_1h",
+    "cache_read",
+    "output"
+   ]
+  },
+  "claude-haiku-5-5": {
+   "cache_write_1h": 0.1668,
+   "cache_read": 0.0249,
+   "output": 0.4823,
+   "input": 0.0834,
+   "cache_write_5m": 0.10425000000000001,
+   "jobs": 1301,
+   "median_error": 0.0014,
+   "fitted": [
+    "cache_write_1h",
+    "cache_read",
+    "output"
+   ]
+  },
+  "claude-opus-5-5": {
+   "cache_write_1h": 8.0554,
+   "cache_read": 0.2561,
+   "output": 19.8608,
+   "input": 4.0277,
+   "cache_write_5m": 5.034625,
+   "jobs": 114,
+   "median_error": 0.0003,
+   "fitted": [
+    "cache_write_1h",
+    "cache_read",
+    "output"
+   ]
+  },
+  "claude-sonnet-5-5": {
+   "cache_write_5m": 6.0012,
+   "cache_read": 0.3012,
+   "output": 14.9999,
+   "cache_write_1h": 9.60192,
+   "input": 4.80096,
+   "jobs": 1416,
+   "median_error": 0.0004,
+   "fitted": [
+    "cache_write_5m",
+    "cache_read",
+    "output"
+   ]
+  }
+ }
+}

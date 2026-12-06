@@ -269,10 +269,13 @@ def cmd_prices(a):
 
 
 def load_prices():
-    try:
-        return json.load(open(PRICES))["by_model"]
-    except (OSError, ValueError, KeyError):
-        return {}
+    """Your fitted prices (runs/prices.json), else the dated table shipped with the skill."""
+    for path in (PRICES, os.path.join(HERE, "prices_default.json")):
+        try:
+            return json.load(open(path))["by_model"]
+        except (OSError, ValueError, KeyError):
+            continue
+    return {}
 
 
 def first_prompt(fp):
@@ -292,11 +295,26 @@ def first_prompt(fp):
     return ""
 
 
-# Headless runs that save no transcript: (name, request log). Each line needs "t" (ISO time), "cost_usd"
-# (the list cost Claude Code reports) and "models"; token fields as the batch reader writes them.
-HEADLESS_LEDGERS = [
-    ("job batch reader", "~/Projects/Work/Jobhunt/AI/Discovery/runs/batch_reader/requests.jsonl"),
-]
+# Your own settings live in ~/.claude/session-meter-config.json (see README, "Settings"):
+#   headless_logs   [{"name": ..., "path": ...}]  request logs of headless runs that keep no transcript;
+#                   each line needs "t" (ISO time), "cost_usd" (list cost) and "models"; token fields
+#                   "input", "cache_write", "cache_read", "output" if known
+#   backcheck_logs  [{"path": ..., "prefix": ...}]  run logs with start, end, meter_start, meter_end
+#   surface_file    a file of {"at": ISO time, "surface": name} lines: when claude.ai chat, voice or the
+#                   phone was in use (default runs/surface_activity.jsonl)
+#   chat_surfaces   which surface names count (default voice, chat, phone, mobile chat, desktop)
+CONFIG_FILE = os.path.expanduser("~/.claude/session-meter-config.json")
+
+
+def config():
+    try:
+        return json.load(open(CONFIG_FILE))
+    except (OSError, ValueError):
+        return {}
+
+
+def headless_ledgers():
+    return [(h.get("name", "headless"), h["path"]) for h in config().get("headless_logs") or [] if h.get("path")]
 
 
 def window_costs(since, until):
@@ -364,7 +382,7 @@ def window_costs(since, until):
                 else:
                     s["unpriced"] += 1
     # Headless runs that keep no transcript but log each request's time and list cost.
-    for name, path in HEADLESS_LEDGERS:
+    for name, path in headless_ledgers():
         try:
             f = open(os.path.expanduser(path))
         except OSError:
@@ -600,20 +618,24 @@ def reset_key(v):
             return str(v)
 
 
-SURFACES = os.path.join(RUNS, "surface_activity.jsonl")
-CHAT_SURFACES = ("voice", "chat", "phone", "mobile chat", "desktop")  # "web" is the goals board page, not Claude
+def surface_file():
+    return os.path.expanduser(config().get("surface_file") or os.path.join(RUNS, "surface_activity.jsonl"))
+
+
+def chat_surfaces():
+    return tuple(config().get("chat_surfaces") or ("voice", "chat", "phone", "mobile chat", "desktop"))
 
 
 def surfaces_between(t0, t1, pad=300):
     """Count of life-database calls per claude.ai surface in the window (padded by pad seconds), from
-    runs/surface_activity.jsonl, which the nightly run saves from life.access_log."""
+    the settings file's surface_file (one JSON line per use: at, surface)."""
     lo, hi = parse_t(t0).timestamp() - pad, parse_t(t1).timestamp() + pad
-    out = {}
+    out, cs = {}, chat_surfaces()
     try:
-        for line in open(SURFACES):
+        for line in open(surface_file()):
             try:
                 d = json.loads(line)
-                if d.get("surface") in CHAT_SURFACES and lo <= parse_t(d["at"]).timestamp() <= hi:
+                if d.get("surface") in cs and lo <= parse_t(d["at"]).timestamp() <= hi:
                     out[d["surface"]] = out.get(d["surface"], 0) + 1
             except (ValueError, KeyError):
                 continue
@@ -936,7 +958,7 @@ def cmd_kpi(a):
     hk = (load_calibration().get("claude-haiku-5-5") or {}).get("points_per_usd", 2.52)
     spent = sum((r.get("poll_cost_usd") or 0) for r in meter_readings() if parse_t(r["t"]).timestamp() >= day)
     add("Cost of measuring", "%.2f points a day" % (spent * hk), "0.5 at most", spent * hk <= 0.5,
-        "poller only; the Sunday drift run is extra")
+        "poller only; the weekly drift run is extra")
 
     met = sum(1 for r in res if r["met"])
     print("Session meter KPIs, %s: %d of %d met\n" % (now()[:16].replace("T", " "), met, len(res)))
@@ -945,6 +967,121 @@ def cmd_kpi(a):
                                               r["target"]))
     with open(KPI_LOG, "a") as f:
         f.write(json.dumps({"t": now(), "met": met, "of": len(res), "kpis": res}) + "\n")
+    return 0
+
+
+KPI_TARGETS = {  # name: (unit, low, high); a None end is open
+    "Estimate accuracy": ("% error", None, 25), "Conversion accuracy": ("% error", None, 15),
+    "Coverage": ("%", 90, 110), "Data volume": (" intervals", 50, None),
+    "Reading uptime": ("%", 95, None), "Freshness": (" days", None, 28),
+    "Guess logging rate": ("%", 80, None), "Cost of measuring": (" points a day", None, 0.5),
+}
+
+
+def _kpi_number(k):
+    v = k.get("value") or ""
+    m = re.search(r"oldest (\d+(?:\.\d+)?)", v) if k.get("kpi") == "Freshness" else None
+    m = m or re.search(r"(\d+(?:\.\d+)?)", v)
+    return float(m.group(1)) if m else None
+
+
+def cmd_page(a):
+    """Write a self-contained KPI page: one small chart per KPI, its daily readings against the target."""
+    import html as H
+    path = os.path.join(RUNS, "kpi.jsonl")
+    recs = []
+    for line in open(path) if os.path.exists(path) else []:
+        try:
+            recs.append(json.loads(line))
+        except ValueError:
+            pass
+    if not recs:
+        print("No KPI readings yet: run `session_meter.py kpi` first.")
+        return 1
+    byday = {}
+    for r in recs:  # last reading of each day
+        byday[r["t"][:10]] = r
+    days = sorted(byday)[-60:]
+    last = byday[days[-1]]
+    cards = []
+    for k in last["kpis"]:
+        name = k["kpi"]
+        unit, lo, hi = KPI_TARGETS.get(name, ("", None, None))
+        pts = []
+        for d in days:
+            for kk in byday[d]["kpis"]:
+                if kk["kpi"] == name and _kpi_number(kk) is not None:
+                    pts.append((d, _kpi_number(kk), kk.get("met")))
+        W, Hh, P = 260, 90, 8
+        vals = [p[1] for p in pts] + [x for x in (lo, hi) if x is not None]
+        top = max(vals + [1]) * 1.15
+        def y(v):
+            return Hh - P - (Hh - 2 * P) * (v / top)
+        def x(i):
+            return P + (W - 2 * P) * (i / max(1, len(pts) - 1)) if len(pts) > 1 else W / 2
+        band = ""
+        if lo is not None or hi is not None:
+            y1, y2 = y(hi if hi is not None else top), y(lo if lo is not None else 0)
+            band = '<rect x="%d" y="%.1f" width="%d" height="%.1f" class="band"/>' % (P, y1, W - 2 * P, y2 - y1)
+        line = ""
+        if len(pts) > 1:
+            line = '<polyline class="line" points="%s"/>' % " ".join("%.1f,%.1f" % (x(i), y(p[1])) for i, p in enumerate(pts))
+        dots = "".join('<circle cx="%.1f" cy="%.1f" r="3" class="%s"><title>%s: %s</title></circle>'
+                       % (x(i), y(p[1]), "met" if p[2] else "miss", p[0], p[1]) for i, p in enumerate(pts))
+        cards.append("""<section class="card %s">
+  <h2>%s</h2><div class="now">%s</div>
+  <div class="target">Target: %s</div>
+  <svg viewBox="0 0 %d %d" role="img" aria-label="%s over time">%s%s%s</svg>
+  <p class="detail">%s</p>
+</section>""" % ("met" if k.get("met") else "miss", H.escape(name), H.escape(k.get("value", "")),
+                 H.escape(k.get("target", "")), W, Hh, H.escape(name), band, line, dots, H.escape(k.get("detail", ""))))
+    page = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Session meter KPIs</title>
+<style>
+:root{--bg:#fafaf7;--fg:#1f2328;--mute:#6b7075;--card:#fff;--edge:#e3e3dd;--met:#2f7d4f;--miss:#b07a1a;--band:#2f7d4f1f;--line:#8a8f94}
+@media (prefers-color-scheme:dark){:root{--bg:#16181a;--fg:#e8e8e4;--mute:#9aa0a6;--card:#1f2225;--edge:#2e3236;--band:#4fb07a26;--met:#5cc28a;--miss:#e0a948;--line:#6f757b}}
+body{margin:0;padding:28px;background:var(--bg);color:var(--fg);font:15px/1.45 -apple-system,system-ui,sans-serif}
+header{max-width:1100px;margin:0 auto 20px}h1{font-size:22px;margin:0 0 4px}.sub{color:var(--mute)}
+.grid{max-width:1100px;margin:0 auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px}
+.card{background:var(--card);border:1px solid var(--edge);border-radius:10px;padding:14px 16px;border-top:4px solid var(--miss)}
+.card.met{border-top-color:var(--met)}h2{font-size:14px;margin:0;color:var(--mute);font-weight:600}
+.now{font-size:17px;font-weight:600;margin:4px 0 2px}.target{font-size:13px;color:var(--mute)}
+svg{width:100%%;height:auto;margin-top:8px}.band{fill:var(--band)}.line{fill:none;stroke:var(--line);stroke-width:1.5}
+circle.met{fill:var(--met)}circle.miss{fill:var(--miss)}.detail{font-size:12px;color:var(--mute);margin:6px 0 0}
+footer{max-width:1100px;margin:20px auto 0;color:var(--mute);font-size:12px}
+</style></head><body>
+<header><h1>Session meter KPIs</h1>
+<div class="sub">%d of %d met on %s. Shaded band: the target. Green: met; amber: not yet.</div></header>
+<div class="grid">
+%s
+</div>
+<footer>Written by <code>session_meter.py page</code> from runs/kpi.jsonl, %d daily reading%s. Updated each night.</footer>
+</body></html>
+""" % (last.get("met", 0), last.get("of", 0), days[-1], "\n".join(cards), len(days), "" if len(days) == 1 else "s")
+    out = a.out or os.path.join(RUNS, "kpi.html")
+    with open(out, "w") as f:
+        f.write(page)
+    print("KPI page written: %s (%d of %d met)" % (out, last.get("met", 0), last.get("of", 0)))
+    return 0
+
+
+def cmd_nightly(a):
+    """Everything the nightly pass does, in order: score meter moves, back-check configured run logs,
+    refit, report the KPIs and write the KPI page. Local only, no tokens."""
+    steps = [("ticks", lambda: cmd_ticks(a))]
+    for b in config().get("backcheck_logs") or []:
+        if b.get("path"):
+            ns = argparse.Namespace(log=b["path"], prefix=b.get("prefix", "log"), session=None, redo=False)
+            steps.append(("backcheck " + b.get("prefix", "log"), lambda ns=ns: cmd_backcheck(ns)))
+    steps += [("fitreal", lambda: cmd_fitreal(argparse.Namespace(block=5, max_lag=900))),
+              ("kpi", lambda: cmd_kpi(a)), ("page", lambda: cmd_page(argparse.Namespace(out=None)))]
+    for name, f in steps:
+        print("── %s" % name)
+        try:
+            f()
+        except Exception as e:  # noqa: BLE001  one failing step must not stop the rest
+            print("%s failed: %r" % (name, e))
     return 0
 
 
@@ -1666,6 +1803,11 @@ def main():
     s.set_defaults(f=cmd_fitreal)
     s = sub.add_parser("kpi", help="the release KPIs against their targets, one report")
     s.set_defaults(f=cmd_kpi)
+    s = sub.add_parser("nightly", help="ticks, back-checks, fitreal, kpi and the KPI page, in one go")
+    s.set_defaults(f=cmd_nightly)
+    s = sub.add_parser("page", help="write the KPI page (runs/kpi.html)")
+    s.add_argument("--out", help="where to write it (default runs/kpi.html)")
+    s.set_defaults(f=cmd_page)
     s = sub.add_parser("accuracy", help="summary of all checks")
     s.add_argument("--last", type=int, default=10); s.set_defaults(f=cmd_accuracy)
     a = ap.parse_args()

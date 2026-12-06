@@ -1,3 +1,7 @@
 runs/calibration.json
 runs/frozen.json
 __pycache__/
+# personal run data: never published
+runs/*
+!runs/PEAK_VS_OFFPEAK.md
+scripts/com.mtumi.session-meter-poll.plist

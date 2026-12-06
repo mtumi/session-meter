@@ -71,6 +71,18 @@ Some sessions must never be paused, such as one that relays messages or re-arms 
 
 A listed session is never paused and its prompts are never held. Pausing works on processes, so the guard notes the process of a listed session each time it takes a prompt; a listed session that hasn't taken a prompt since you added it may still be paused once (it restarts with the others when the check ends).
 
+**Background measuring (optional, Mac and Linux)**
+
+A one-off run measures the meter under a test load. To see how that holds up on your real work, three optional parts keep measuring in the background. Turn on any of them with `scripts/install.py`; it writes the files and prints the command that switches each one on, and loads nothing by itself:
+
+```bash
+python3 ~/.claude/skills/session-meter/scripts/install.py all
+```
+
+- `statusline`: Claude Code's status line logs each meter reading, for free. Terminal sessions only; the desktop app shows no status line. A status line you already have keeps running, and its output is shown first.
+- `poller`: one tiny Haiku call reads the meter every 5 minutes while a Claude Code session is active, every 15 minutes otherwise. About $0.0002 a reading, which has not moved the meter in testing.
+- `nightly`: at 4:30 AM, scores the day's meter moves against your transcripts, refits, and writes the KPI page (see "Measuring how well it works").
+
 ## Questions
 
 **Does it use my meter?** Yes. That is the point. A run uses about 2 points: up to one point to reach the starting gun, then one point measured. Once 3 points are used it starts no new jobs; the few already running finish, a small fraction of a point.
@@ -109,7 +121,48 @@ Rerun it after changing plan, after a Claude Code update, and whenever an estima
 
 Anthropic has made the session drain faster on weekdays from 8am to 2pm Eastern (5am to 11am Pacific), and says that no longer applies to Claude Code on Pro and Max. To check your account, run it once in that window and once outside it, and compare.
 
+## Settings
+
+`~/.claude/session-meter-config.json`, all optional:
+
+| Key | What it does |
+|---|---|
+| `always_on` | Session names or ids never paused or held during a run. |
+| `headless_logs` | Logs from your own headless jobs run with `--no-session-persistence`, which keep no transcript: `[{"name": "...", "path": "..."}]`, one JSON line per request with `t`, `cost_usd`, `models`. Without them, their spend shows as unexplained. |
+| `backcheck_logs` | Logs of long runs that note the meter at start and end: `[{"path": "...", "prefix": "..."}]`, one JSON line per run with `start`, `end`, `meter_start`, `meter_end`. `nightly` checks each new run against the estimate. |
+| `surface_file` | If you keep a record of when you used claude.ai chat, voice or the phone (one JSON line per use: `at`, `surface`), meter moves in those minutes are left out of the fit. |
+| `chat_surfaces` | The surface names in that file to treat as Claude use. |
+| `poll_model` | The model the poller uses (default Haiku). |
+| `statusline_chain` | Set by the installer: your earlier status line command. |
+
+## Measuring how well it works
+
+The earlier releases had no measure of success. This one has eight, checked every night by `session_meter.py nightly` and drawn by `session_meter.py page` as one panel per measure, its daily readings against the target band:
+
+![KPI page](docs/kpi.png)
+
+| Measure | Target | What it shows |
+|---|---|---|
+| Estimate accuracy | within 25% median error, 10 a month | Percent-of-session guesses Claude logged before work, scored against the meter after. |
+| Conversion accuracy | within 15% | The calibration's dollars-to-points figure against real work. |
+| Coverage | 90% to 110% over a week | How much of the meter's movement the transcripts explain. |
+| Data volume | 50 intervals a week | Meter moves with readings close enough to price. |
+| Reading uptime | 95% | Share of active periods with a meter reading. |
+| Freshness | 28 days at most | Age of the oldest per-model calibration. |
+| Guess logging rate | 80% | Share of percent-of-session figures in Claude's replies that were logged first. Rough. |
+| Cost of measuring | 0.5 points a day at most | What the poller spends. |
+
+The first readings, on 2026-12-06, met 3 of 8. The headless calibration overstated real agent work by about half (median 53% over four runs), which is what the per-tick fit is for.
+
 ## Changes
+
+**v0.3.0, 2026-12-06**
+
+- Measures itself: eight KPIs with targets, checked nightly and drawn as a chart page (`kpi`, `page`, `nightly`).
+- Checks estimates after the fact: `guess` logs a percent-of-session figure before work, `check` scores it after, sharing the meter's move across every session that ran. `backcheck` does the same for logged runs; `accuracy` summarizes.
+- Learns from real work, not only test runs: the status line and a background poller log the meter; `ticks` prices each one-point move from every session's transcript, and `fitreal` fits points per dollar per model from them. `estimate` shows the real-work figure once there is one.
+- `window` shows points and dollars per session for any span; `prices` fits list prices per model, with a shipped default table.
+- `scripts/install.py` sets up the status line, poller and nightly job. Personal paths moved into the settings file.
 
 **v0.2.3, 2026-12-03**
 

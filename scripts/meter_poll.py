@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Background meter reader for sessions that run no status line (the Claude desktop app).
 
-Run every 5 minutes by launchd (com.mtumi.session-meter-poll). While any Claude Code transcript on
+Run every 5 minutes by launchd or cron (scripts/install.py poller). While any Claude Code transcript on
 this machine changed in the last ACTIVE_WINDOW seconds it reads every time; otherwise only every
 IDLE_EVERY seconds. Idle readings matter: a meter move with no Claude Code activity here must come
 from claude.ai chat, voice, the phone or another computer. Each reading is one tiny Haiku call (about
@@ -29,7 +29,23 @@ ERR = os.path.join(RUNS, "meter_poll_errors.log")
 ACTIVE_WINDOW = 10 * 60
 IDLE_EVERY = 15 * 60
 MODEL = "claude-haiku-5-5"
-CLAUDE = "/opt/homebrew/bin/claude"
+
+
+def config():
+    try:
+        return json.load(open(os.path.expanduser("~/.claude/session-meter-config.json")))
+    except (OSError, ValueError):
+        return {}
+
+
+def find_claude():
+    """launchd and cron start with a bare PATH, so look in the usual places too."""
+    import shutil
+    for c in [shutil.which("claude"), os.path.expanduser("~/.local/bin/claude"), "/opt/homebrew/bin/claude",
+              "/usr/local/bin/claude", os.path.expanduser("~/.claude/local/claude")]:
+        if c and os.path.exists(c):
+            return c
+    return "claude"
 
 
 def transcripts_changed_since(t):
@@ -99,10 +115,11 @@ def main():
     if "--force" not in sys.argv and not active and time.time() - prev < IDLE_EVERY - 30:
         return 0
     working = transcripts_changed_since(prev or time.time() - 300)
-    claude = CLAUDE if os.path.exists(CLAUDE) else "claude"
+    claude = find_claude()
+    model = config().get("poll_model") or MODEL
     cmd = [claude, "-p", "--safe-mode", "--strict-mcp-config", "--tools", "", "--setting-sources", "",
            "--no-session-persistence", "--no-chrome", "--disable-slash-commands", "--output-format", "json",
-           "--model", MODEL]
+           "--model", model]
     env = dict(os.environ, ANTHROPIC_LOG="debug")
     t = datetime.now(timezone.utc).isoformat(timespec="seconds")
     try:
@@ -121,7 +138,7 @@ def main():
     cost = re.findall(r'"total_cost_usd":\s*([0-9.eE-]+)', out)
     rec = {"t": t, "five_hour": round(float(five) * 100, 2), "five_hour_resets_at": iso(header(out, "5h-reset")),
            "seven_day": round(float(week) * 100, 2) if week else None,
-           "seven_day_resets_at": iso(header(out, "7d-reset")), "session": None, "model": MODEL,
+           "seven_day_resets_at": iso(header(out, "7d-reset")), "session": None, "model": model,
            "source": "poll", "poll_cost_usd": float(cost[-1]) if cost else None,
            "idle": not active, "sessions_open": open_sessions(), "sessions_writing": working,
            "mac_woke": last_wake(),

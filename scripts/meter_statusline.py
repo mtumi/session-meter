@@ -68,7 +68,17 @@ def main():
                 os.replace(tmp, LAST)
     except Exception:
         pass
-    print("  ".join(out))
+    # Chain onto a status line the user already had (saved by install.py as "statusline_chain").
+    chained = ""
+    try:
+        cmd = json.load(open(os.path.expanduser("~/.claude/session-meter-config.json"))).get("statusline_chain")
+        if cmd:
+            import subprocess
+            chained = subprocess.run(cmd, shell=True, input=raw, capture_output=True, text=True,
+                                     timeout=5).stdout.rstrip("\n")
+    except Exception:
+        chained = ""
+    print("  ".join([x for x in [chained] if x] + out))
 
 
 if __name__ == "__main__":
