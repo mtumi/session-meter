@@ -291,6 +291,13 @@ def first_prompt(fp):
     return ""
 
 
+# Headless runs that save no transcript: (name, request log). Each line needs "t" (ISO time), "cost_usd"
+# (the list cost Claude Code reports) and "models"; token fields as the batch reader writes them.
+HEADLESS_LEDGERS = [
+    ("job batch reader", "~/Projects/Work/Jobhunt/AI/Discovery/runs/batch_reader/requests.jsonl"),
+]
+
+
 def window_costs(since, until):
     """Per session: requests, tokens and list dollars from transcripts between two times."""
     lo, hi = parse_t(since), parse_t(until)
@@ -337,7 +344,11 @@ def window_costs(since, until):
                 toks = {"input": u.get("input_tokens", 0), "cache_write_5m": w5 or 0, "cache_write_1h": w1 or 0,
                         "cache_read": u.get("cache_read_input_tokens", 0), "output": u.get("output_tokens", 0)}
                 s["requests"] += 1
-                bm = s["by_model"].setdefault(mk, {"requests": 0, "usd": 0.0})
+                s.setdefault("tokens", {})
+                tk = mk + (" fast" if u.get("speed") == "fast" else "")
+                for k in PCATS:
+                    s["tokens"].setdefault(tk, dict((c, 0) for c in PCATS))[k] += toks[k]
+                bm = s["by_model"].setdefault(tk, {"requests": 0, "usd": 0.0})
                 bm["requests"] += 1
                 p = prices.get(mk)
                 if not p:
@@ -351,7 +362,44 @@ def window_costs(since, until):
                     s["points"] += usd * c["points_per_usd"]
                 else:
                     s["unpriced"] += 1
+    # Headless runs that keep no transcript but log each request's time and list cost.
+    for name, path in HEADLESS_LEDGERS:
+        try:
+            f = open(os.path.expanduser(path))
+        except OSError:
+            continue
+        with f:
+            for line in f:
+                if '"t"' not in line or '"cost_usd"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                    if not (lo <= parse_t(d["t"]) <= hi) or not d.get("cost_usd"):
+                        continue
+                except (ValueError, KeyError, TypeError):
+                    continue
+                mk = model_key((d.get("models") or ["unknown"])[0])
+                s = sessions.setdefault("headless:" + name, {"session": "headless:" + name, "cwd": None, "file": None,
+                                                              "requests": 0, "usd": 0.0, "points": 0.0, "unpriced": 0,
+                                                              "by_model": {}, "prompt": "headless: " + name})
+                s["requests"] += 1
+                bm = s["by_model"].setdefault(mk, {"requests": 0, "usd": 0.0})
+                bm["requests"] += 1
+                bm["usd"] += d["cost_usd"]
+                s["usd"] += d["cost_usd"]
+                tt = s.setdefault("tokens", {}).setdefault(mk, dict((c, 0) for c in PCATS))
+                tt["input"] += d.get("input", 0)
+                tt["cache_write_5m"] += d.get("cache_write", 0)
+                tt["cache_read"] += d.get("cache_read", 0)
+                tt["output"] += d.get("output", 0)
+                c = cal.get(mk)
+                if c:
+                    s["points"] += d["cost_usd"] * c["points_per_usd"]
+                else:
+                    s["unpriced"] += 1
     for s in sessions.values():
+        if s["file"] is None:
+            continue
         s["prompt"] = first_prompt(s["file"])
         s["usd"], s["points"] = round(s["usd"], 3), round(s["points"], 2)
         for bm in s["by_model"].values():
@@ -551,6 +599,28 @@ def reset_key(v):
             return str(v)
 
 
+SURFACES = os.path.join(RUNS, "surface_activity.jsonl")
+CHAT_SURFACES = ("voice", "chat", "phone", "mobile chat", "desktop")  # "web" is the goals board page, not Claude
+
+
+def surfaces_between(t0, t1, pad=300):
+    """Count of life-database calls per claude.ai surface in the window (padded by pad seconds), from
+    runs/surface_activity.jsonl, which the nightly run saves from life.access_log."""
+    lo, hi = parse_t(t0).timestamp() - pad, parse_t(t1).timestamp() + pad
+    out = {}
+    try:
+        for line in open(SURFACES):
+            try:
+                d = json.loads(line)
+                if d.get("surface") in CHAT_SURFACES and lo <= parse_t(d["at"]).timestamp() <= hi:
+                    out[d["surface"]] = out.get(d["surface"], 0) + 1
+            except (ValueError, KeyError):
+                continue
+    except OSError:
+        return None
+    return out
+
+
 def meter_readings():
     try:
         rows = [json.loads(l) for l in open(METER_LOG) if l.strip()]
@@ -581,16 +651,26 @@ def cmd_ticks(a):
         if prev_tick is not None and r1["t"] not in done:
             pts = int(r1["five_hour"]) - int(prev_tick["five_hour"])
             sess = window_costs(prev_tick["t"], r1["t"])
-            usd = {}
+            usd, toks = {}, {}
             for s in sess:
                 for mk, bm in s["by_model"].items():
                     usd[mk] = round(usd.get(mk, 0) + bm["usd"], 4)
+                for mk, tt in (s.get("tokens") or {}).items():
+                    acc = toks.setdefault(mk, dict((c, 0) for c in PCATS))
+                    for c in PCATS:
+                        acc[c] += tt[c]
             rec = {"start": prev_tick["t"], "end": r1["t"], "points": pts, "usd_by_model": usd,
                    "usd": round(sum(usd.values()), 4), "sessions": len([s for s in sess if s["usd"] > 0.01]),
                    "unpriced": sum(s["unpriced"] for s in sess),
                    # The log only learns of a move at the next refresh, so a tick's time can be late
                    # by the gap between readings; note it.
-                   "lag_seconds": int((parse_t(r1["t"]) - parse_t(r0["t"])).total_seconds())}
+                   "lag_seconds": int((parse_t(r1["t"]) - parse_t(r0["t"])).total_seconds()),
+                   "tokens_by_model": toks,
+                   # No Claude Code spend on this machine: the move came from chat, voice, the phone
+                   # or another computer.
+                   "no_code": sum(usd.values()) < 0.05,
+                   "surfaces": surfaces_between(prev_tick["t"], r1["t"]),
+                   "sessions_open": r1.get("sessions_open")}
             with open(TICKS, "a") as f:
                 f.write(json.dumps(rec) + "\n")
             new += 1
@@ -622,15 +702,28 @@ def cmd_fitreal(a):
         ticks = [json.loads(l) for l in open(TICKS) if l.strip()]
     except OSError:
         ticks = []
-    ticks = [t for t in ticks if t["usd"] > 0 and t["lag_seconds"] <= a.max_lag and not t.get("unpriced")]
+    away = [t for t in ticks if t.get("no_code")]
+    if away:
+        by_s = {}
+        for t in away:
+            keys = sorted((t.get("surfaces") or {}).keys()) or ["nothing recorded"]
+            by_s[", ".join(keys)] = by_s.get(", ".join(keys), 0) + t["points"]
+        print("Meter moves with no Claude Code spend on this Mac (chat, voice, phone, other computers): "
+              "%d points; by claude.ai activity in the window: %s." % (
+                  sum(t["points"] for t in away), "; ".join("%s %d" % kv for kv in sorted(by_s.items()))))
+    ticks = [t for t in ticks if t["usd"] > 0 and not t.get("no_code") and t["lag_seconds"] <= a.max_lag
+             and not t.get("unpriced") and not t.get("surfaces")]
     # Join single ticks into blocks of about a.block points: one whole-percent tick is noisy.
     blocks, cur = [], None
     for t in ticks:
         if cur is None:
-            cur = {"points": 0, "usd_by_model": {}}
+            cur = {"points": 0, "usd_by_model": {}, "tokens": {}}
         cur["points"] += t["points"]
         for mk, v in t["usd_by_model"].items():
             cur["usd_by_model"][mk] = cur["usd_by_model"].get(mk, 0) + v
+        for mk, tt in (t.get("tokens_by_model") or {}).items():
+            for c, v in tt.items():
+                cur["tokens"][(mk, c)] = cur["tokens"].get((mk, c), 0) + v / 1e6
         if cur["points"] >= a.block:
             blocks.append(cur)
             cur = None
@@ -651,6 +744,23 @@ def cmd_fitreal(a):
            "median_block_error": round(errs[len(errs) // 2], 3),
            "by_model": dict((m, {"points_per_usd": round(v, 4), "usd_seen": round(sum(r[i] for r in X), 2)})
                             for i, (m, v) in enumerate(zip(models, k)))}
+    # Direct fit: meter points per million tokens of each kind, per model, with no price list in between.
+    # Many unknowns, so it waits for three blocks per unknown; then whichever fit predicts better is used.
+    feats = sorted(set(k for b in blocks for k, v in b["tokens"].items() if v > 0.01))
+    if feats and len(blocks) >= 3 * len(feats):
+        Xt = [[b["tokens"].get(f, 0) for f in feats] for b in blocks]
+        kt = nnls(Xt, y)
+        pt = [sum(a_ * b_ for a_, b_ in zip(r, kt)) for r in Xt]
+        et = sorted(abs(p - t_) / t_ for p, t_ in zip(pt, y))
+        out["token_fit"] = {"median_block_error": round(et[len(et) // 2], 3),
+                            "points_per_mtok": dict(("%s %s" % f, round(v, 4)) for f, v in zip(feats, kt))}
+        out["preferred"] = "tokens" if out["token_fit"]["median_block_error"] < out["median_block_error"] else "dollars"
+        print("Direct token fit: median block error %.0f%% (dollar fit %.0f%%); using the %s fit." % (
+            100 * out["token_fit"]["median_block_error"], 100 * out["median_block_error"], out["preferred"]))
+    else:
+        out["preferred"] = "dollars"
+        print("Direct token fit waits for %d blocks (%d unknowns, three blocks each); %d so far." % (
+            3 * len(feats), len(feats), len(blocks)))
     json.dump(out, open(REAL_CAL, "w"), indent=1)
     print("All models mixed: %.3f points per dollar over %d points. Median block error %.0f%%." % (
         out["mixed_points_per_usd"], total_pts, 100 * out["median_block_error"]))
