@@ -20,6 +20,8 @@ Subcommands (all write to one records file per run, runs/<run>.jsonl):
   check        after the work: the meter's move, each session's share, the guess's error
   backcheck    check every run in a log that recorded meter start and end
   accuracy     summary of all checks
+  ticks        score every move in the free meter log (status line) against the transcripts
+  fitreal      fit points per dollar per model from those moves
 
 Standard library only. Python 3.8 or newer.
 """
@@ -523,6 +525,141 @@ def cmd_accuracy(a):
     return 0
 
 
+# ── ticks: every move of the meter, scored against the transcripts ──────────────────────────
+#
+# runs/meter_log.jsonl is written for free by scripts/meter_statusline.py (the status line) and,
+# where no status line runs, by scripts/meter_poll.py. Each time the 5-hour reading goes from N to N+1
+# within one window, the work since the previous move cost one point. `ticks` turns every such
+# interval into a record of dollars per model from the transcripts; `fitreal` fits points per dollar
+# per model from those records, so estimates rest on real work instead of headless test jobs.
+
+METER_LOG = os.path.join(RUNS, "meter_log.jsonl")
+TICKS = os.path.join(RUNS, "ticks.jsonl")
+REAL_CAL = os.path.join(RUNS, "calibration_real.json")
+
+
+def reset_key(v):
+    """Reset times come as ISO text (poller) or epoch seconds (status line): one form, to the minute."""
+    if v is None:
+        return None
+    try:
+        return datetime.fromtimestamp(int(float(v)), timezone.utc).isoformat()[:16]
+    except (TypeError, ValueError):
+        try:
+            return parse_t(str(v)).astimezone(timezone.utc).isoformat()[:16]
+        except ValueError:
+            return str(v)
+
+
+def meter_readings():
+    try:
+        rows = [json.loads(l) for l in open(METER_LOG) if l.strip()]
+    except OSError:
+        return []
+    rows = [r for r in rows if r.get("five_hour") is not None]
+    rows.sort(key=lambda r: r["t"])
+    return rows
+
+
+def cmd_ticks(a):
+    rows = meter_readings()
+    done = set()
+    try:
+        done = set(json.loads(l)["end"] for l in open(TICKS) if l.strip())
+    except OSError:
+        pass
+    new, prev_tick = 0, None
+    for i in range(1, len(rows)):
+        r0, r1 = rows[i - 1], rows[i]
+        same_window = reset_key(r0.get("five_hour_resets_at")) == reset_key(r1.get("five_hour_resets_at"))
+        if not same_window or r1["five_hour"] < r0["five_hour"]:
+            prev_tick = None  # a reset: the next move is a new starting gun
+            continue
+        if int(r1["five_hour"]) <= int(r0["five_hour"]):
+            continue
+        # r1 is the first reading at a new whole percent: a tick.
+        if prev_tick is not None and r1["t"] not in done:
+            pts = int(r1["five_hour"]) - int(prev_tick["five_hour"])
+            sess = window_costs(prev_tick["t"], r1["t"])
+            usd = {}
+            for s in sess:
+                for mk, bm in s["by_model"].items():
+                    usd[mk] = round(usd.get(mk, 0) + bm["usd"], 4)
+            rec = {"start": prev_tick["t"], "end": r1["t"], "points": pts, "usd_by_model": usd,
+                   "usd": round(sum(usd.values()), 4), "sessions": len([s for s in sess if s["usd"] > 0.01]),
+                   "unpriced": sum(s["unpriced"] for s in sess),
+                   # The log only learns of a move at the next refresh, so a tick's time can be late
+                   # by the gap between readings; note it.
+                   "lag_seconds": int((parse_t(r1["t"]) - parse_t(r0["t"])).total_seconds())}
+            with open(TICKS, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+            new += 1
+        prev_tick = r1
+    print("%d new tick intervals (%d readings in the log)." % (new, len(rows)))
+    return 0
+
+
+def nnls(rows, ys, iters=4000):
+    """Non-negative least squares by projected coordinate descent (small problems, plain Python)."""
+    n = len(rows[0])
+    x = [0.0] * n
+    col = [[r[j] for r in rows] for j in range(n)]
+    nn = [sum(v * v for v in c) or 1e-12 for c in col]
+    res = list(ys)
+    for _ in range(iters):
+        for j in range(n):
+            g = sum(c * e for c, e in zip(col[j], res))
+            new = max(0.0, x[j] + g / nn[j])
+            d = new - x[j]
+            if d:
+                res = [e - d * c for e, c in zip(res, col[j])]
+                x[j] = new
+    return x
+
+
+def cmd_fitreal(a):
+    try:
+        ticks = [json.loads(l) for l in open(TICKS) if l.strip()]
+    except OSError:
+        ticks = []
+    ticks = [t for t in ticks if t["usd"] > 0 and t["lag_seconds"] <= a.max_lag and not t.get("unpriced")]
+    # Join single ticks into blocks of about a.block points: one whole-percent tick is noisy.
+    blocks, cur = [], None
+    for t in ticks:
+        if cur is None:
+            cur = {"points": 0, "usd_by_model": {}}
+        cur["points"] += t["points"]
+        for mk, v in t["usd_by_model"].items():
+            cur["usd_by_model"][mk] = cur["usd_by_model"].get(mk, 0) + v
+        if cur["points"] >= a.block:
+            blocks.append(cur)
+            cur = None
+    models = sorted(set(m for b in blocks for m, v in b["usd_by_model"].items() if v > 0))
+    print("%d tick intervals usable, %d blocks of about %d points, models: %s" % (
+        len(ticks), len(blocks), a.block, ", ".join(models) or "none"))
+    if len(blocks) < max(3, 2 * len(models)):
+        print("Not enough yet: need at least %d blocks (two per model, three at the least)." % max(3, 2 * len(models)))
+        return 0
+    X = [[b["usd_by_model"].get(m, 0) for m in models] for b in blocks]
+    y = [b["points"] for b in blocks]
+    k = nnls(X, y)
+    pred = [sum(a_ * b_ for a_, b_ in zip(r, k)) for r in X]
+    errs = sorted(abs(p - t) / t for p, t in zip(pred, y))
+    total_pts, total_usd = sum(y), sum(sum(r) for r in X)
+    out = {"date": now()[:10], "blocks": len(blocks), "ticks": len(ticks), "points": total_pts,
+           "usd": round(total_usd, 2), "mixed_points_per_usd": round(total_pts / total_usd, 4),
+           "median_block_error": round(errs[len(errs) // 2], 3),
+           "by_model": dict((m, {"points_per_usd": round(v, 4), "usd_seen": round(sum(r[i] for r in X), 2)})
+                            for i, (m, v) in enumerate(zip(models, k)))}
+    json.dump(out, open(REAL_CAL, "w"), indent=1)
+    print("All models mixed: %.3f points per dollar over %d points. Median block error %.0f%%." % (
+        out["mixed_points_per_usd"], total_pts, 100 * out["median_block_error"]))
+    for m, v in out["by_model"].items():
+        print("  %-20s %.3f points per dollar ($%.2f seen)" % (m, v["points_per_usd"], v["usd_seen"]))
+    print("Saved to runs/calibration_real.json. A model with little money seen is poorly pinned down.")
+    return 0
+
+
 # ── quiet: pause other Claude Code sessions for the measurement ─────────────────────────────
 
 import re
@@ -756,6 +893,16 @@ def cmd_estimate(a):
     print("About %.1f%% of the 5-hour session on %s (rough; measured %s on %s%s)." % (
         pts, c.get("model", "an unrecorded model"), c["date"], c.get("plan") or "unknown plan",
         "; that measurement was approximate: " + c["approximate_why"] if c.get("approximate") else ""))
+    try:
+        real = json.load(open(os.path.join(RUNS, "calibration_real.json")))
+    except (OSError, ValueError):
+        real = None
+    if real:
+        r = (real.get("by_model") or {}).get(c.get("model"))
+        k = r["points_per_usd"] if r and r.get("usd_seen", 0) >= 20 else real["mixed_points_per_usd"]
+        print("On real work (%s, %d points of meter moves): about %.1f%%%s." % (
+            real["date"], real["points"], a.cost_usd * k, "" if r and r.get("usd_seen", 0) >= 20 else
+            ", all models mixed, since this model is not pinned down yet"))
     return 0
 
 
@@ -1223,6 +1370,12 @@ def main():
     s.add_argument("--log", required=True); s.add_argument("--prefix", default="log")
     s.add_argument("--session", help="the session whose share to report (id or words from its first prompt)")
     s.add_argument("--redo", action="store_true"); s.set_defaults(f=cmd_backcheck)
+    s = sub.add_parser("ticks", help="score every meter move in runs/meter_log.jsonl against the transcripts")
+    s.set_defaults(f=cmd_ticks)
+    s = sub.add_parser("fitreal", help="fit points per dollar per model from the tick intervals (real work)")
+    s.add_argument("--block", type=int, default=5, help="points per block (single ticks are noisy)")
+    s.add_argument("--max-lag", type=int, default=900, help="drop ticks whose readings were further apart (seconds)")
+    s.set_defaults(f=cmd_fitreal)
     s = sub.add_parser("accuracy", help="summary of all checks")
     s.add_argument("--last", type=int, default=10); s.set_defaults(f=cmd_accuracy)
     a = ap.parse_args()

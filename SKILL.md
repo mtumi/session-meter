@@ -53,6 +53,13 @@ The meter is account-wide, so every check accounts for what else ran. Each Claud
 
 First back-check, 2026-12-06, four job list runs (92 points): the calibration overstated the meter by 44% to 66% (median 53%). Real work came to 0.64 points per dollar against 0.85 to 0.88 for Opus and Sonnet in the headless calibration. When giving a percent of the session for long agent work, give the calibrated figure and say the back-checks put real work about a third lower, until more checks settle it.
 
+## The free meter log and real-work figures
+Measuring is folded into ordinary work rather than separate runs. Two writers keep `runs/meter_log.jsonl`, a reading each time the meter is seen:
+- `scripts/meter_statusline.py`, the Claude Code status line (`statusLine` in `~/.claude/settings.json`). Free, but it runs only in terminal sessions; the desktop app runs no status line.
+- `scripts/meter_poll.py`, run every 5 minutes by launchd (`scripts/com.mtumi.session-meter-poll.plist`, installed in `~/Library/LaunchAgents`). It does nothing unless a Claude Code transcript changed in the last 10 minutes; otherwise one tiny Haiku call (about $0.0005, no transcript) reads the meter from the reply headers. Errors go to `runs/meter_poll_errors.log`.
+
+`session_meter.py ticks` turns every move from N to N+1 into an interval priced from the transcripts of every session that ran (`runs/ticks.jsonl`); a tick is only known at the next reading, so each carries its lag. `session_meter.py fitreal` joins ticks into blocks of about 5 points and fits points per dollar per model (`runs/calibration_real.json`). Once that file exists, `estimate` prints the real-work figure under the headless one. The nightly job list run does `backcheck`, `ticks`, `fitreal` and `accuracy` every night, and on Sundays one 2-point headless run, rotating models, to catch drift in the meter's rules.
+
 ## After calibrating: talk in percent of the session
 Once `runs/calibration.json` exists, whenever you estimate how big or costly a piece of work is (in tokens, time, dollars or number of calls), also give it as a rough percent of the 5-hour session, for the rest of the conversation and in later ones while the calibration is still current: "this will use about 6% of your 5-hour session". Get the number with `session_meter.py estimate --model <the model doing the work> --cost-usd <dollar figure from the job report or the plan>`. If that model has no figure yet, say so and offer to measure it; never borrow another model's figure. Say "about" and give a range when the estimate is loose. Say the calibration date and plan when it matters, and recommend re-measuring if the plan or the rules may have changed.
 
