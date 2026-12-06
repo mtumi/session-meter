@@ -64,6 +64,22 @@ Headless runs that keep no transcript are counted from their own request logs, l
 
 `session_meter.py ticks` turns every move from N to N+1 into an interval priced from the transcripts of every session that ran (`runs/ticks.jsonl`); a tick is only known at the next reading, so each carries its lag. Fast-mode replies are kept under their own key (`<model> fast`). A tick with no Claude Code spend on this Mac is marked `no_code`: it came from claude.ai chat, voice, the phone or another computer; `surfaces` counts life-database calls from voice, chat and phone in the window (from `runs/surface_activity.jsonl`, saved nightly from `life.access_log`). `session_meter.py fitreal` reports those moves by surface, leaves them and any tick with chat or voice activity out of the fit, joins the rest into blocks of about 5 points and fits points per dollar per model; once there are three blocks per unknown it also fits points per million tokens of each kind per model directly, and keeps whichever predicts better (`runs/calibration_real.json`). Once that file exists, `estimate` prints the real-work figure under the headless one. The nightly job list run does `backcheck`, `ticks`, `fitreal` and `accuracy` every night, and on Sundays one 2-point headless run, rotating models, to catch drift in the meter's rules.
 
+## KPIs
+`session_meter.py kpi` prints the release's success measures against their targets and appends them to `runs/kpi.jsonl`; the nightly job list run prints it every night.
+
+| KPI | Target |
+| --- | --- |
+| Estimate accuracy: median error of logged guesses against what was measured (small jobs against the session's own transcript, through the real-work figure) | within 25%, at least 10 scored a month |
+| Conversion accuracy: transcript cost turned into points, against the meter (the better of back-checks and the real-work fit) | within 15% |
+| Coverage: share of the points moved in Code-only windows that transcripts and headless logs explain | 90% to 110% over a week |
+| Data volume: usable meter-move intervals | 50 a week |
+| Reading uptime: active 5-minute periods with a meter reading | 95% |
+| Freshness: age of each model's newest calibration | 28 days at most |
+| Guess logging rate: session-percent figures Claude gave against guesses logged with `guess` (rough text match) | 80% |
+| Cost of measuring: the poller's spend | 0.5 points a day at most |
+
+Whenever you give a percent of the 5-hour session for work you are about to do, also log it with `session_meter.py guess`, with the meter reading from `mcp__ccd_session_mgmt__get_usage`; the guess logging rate counts the ones you skip.
+
 ## After calibrating: talk in percent of the session
 Once `runs/calibration.json` exists, whenever you estimate how big or costly a piece of work is (in tokens, time, dollars or number of calls), also give it as a rough percent of the 5-hour session, for the rest of the conversation and in later ones while the calibration is still current: "this will use about 6% of your 5-hour session". Get the number with `session_meter.py estimate --model <the model doing the work> --cost-usd <dollar figure from the job report or the plan>`. If that model has no figure yet, say so and offer to measure it; never borrow another model's figure. Say "about" and give a range when the estimate is loose. Say the calibration date and plan when it matters, and recommend re-measuring if the plan or the rules may have changed.
 

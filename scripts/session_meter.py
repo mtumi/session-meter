@@ -20,6 +20,7 @@ Subcommands (all write to one records file per run, runs/<run>.jsonl):
   check        after the work: the meter's move, each session's share, the guess's error
   backcheck    check every run in a log that recorded meter start and end
   accuracy     summary of all checks
+  kpi          the release KPIs against their targets
   ticks        score every move in the free meter log (status line) against the transcripts
   fitreal      fit points per dollar per model from those moves
 
@@ -770,6 +771,183 @@ def cmd_fitreal(a):
     return 0
 
 
+# ── kpi: the release's success measures, one report ──────────────────────────────────────────
+#
+# Seven KPIs and one cost limit, each with its target. Prints a table and appends one line to
+# runs/kpi.jsonl so the trend can be read later. Everything is local; no tokens.
+
+import re  # noqa: E402  (also imported below, for the quiet section)
+
+KPI_LOG = os.path.join(RUNS, "kpi.jsonl")
+GUESS_TEXT = re.compile(r"(\d+(?:\.\d+)?)\s*(?:%|percent)(?:\s*(?:to|-|–)\s*\d+(?:\.\d+)?\s*(?:%|percent))?\s+of\s+"
+                        r"(?:a|the|one|your)\s+(?:single\s+)?5-hour", re.I)
+
+
+def _rows(path):
+    try:
+        return [json.loads(l) for l in open(path) if l.strip()]
+    except (OSError, ValueError):
+        return []
+
+
+def _median(v):
+    v = sorted(v)
+    return v[len(v) // 2] if v else None
+
+
+def _real_factor(model):
+    """Real-work points per dollar divided by the headless figure for this model (1.0 if unknown)."""
+    try:
+        real = json.load(open(REAL_CAL))
+    except (OSError, ValueError):
+        return None
+    c = load_calibration().get(model_key(model or "")) or {}
+    r = (real.get("by_model") or {}).get(model_key(model or "")) or {}
+    k = r["points_per_usd"] if r.get("usd_seen", 0) >= 20 else real.get("mixed_points_per_usd")
+    return k / c["points_per_usd"] if (k and c.get("points_per_usd")) else None
+
+
+def _reply_times(since_ts):
+    """Times of every Claude Code reply on this machine since since_ts, plus Claude's text replies."""
+    times, texts = [], []
+    for fp in glob.glob(os.path.expanduser("~/.claude/projects/**/*.jsonl"), recursive=True):
+        try:
+            if os.path.getmtime(fp) < since_ts:
+                continue
+            f = open(fp)
+        except OSError:
+            continue
+        with f:
+            for line in f:
+                if '"assistant"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                    if d.get("type") != "assistant":
+                        continue
+                    t = parse_t(d["timestamp"]).timestamp()
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if t < since_ts:
+                    continue
+                times.append(t)
+                for c in (d.get("message") or {}).get("content") or []:
+                    if isinstance(c, dict) and c.get("type") == "text" and "5-hour" in c.get("text", ""):
+                        texts.append((t, c["text"]))
+    return times, texts
+
+
+def cmd_kpi(a):
+    t_now = time.time()
+    week, month, day = t_now - 7 * 86400, t_now - 30 * 86400, t_now - 86400
+    res = []
+
+    def add(name, value, target, ok, detail):
+        res.append({"kpi": name, "value": value, "target": target, "met": ok, "detail": detail})
+
+    checks = _rows(CHECKS)
+    # 1. Estimate accuracy: logged guesses against what was measured. Small jobs (under 3 points, where
+    # the whole-percent meter is mostly rounding) are scored against the session's own transcript,
+    # converted with the real-work figure.
+    errs = []
+    for r in checks:
+        if r.get("guess_points") is None or parse_t(r["checked"]).timestamp() < month:
+            continue
+        if not r.get("small") and r.get("session_attributed"):
+            truth = r["session_attributed"]
+        else:
+            g = find_guess(r["label"]) or {}
+            f = _real_factor(g.get("model")) or 1.0
+            truth = (r.get("session_points") or 0) * f
+        if truth and truth > 0:
+            errs.append((r["guess_points"] - truth) / truth)
+    med = _median([abs(e) for e in errs])
+    add("Estimate accuracy", None if med is None else "%d%% median error (%d scored, %s)" % (
+        round(100 * med), len(errs), "running high" if _median(errs) and _median(errs) > 0 else "running low"),
+        "within 25%, 10 a month", bool(med is not None and med <= 0.25 and len(errs) >= 10),
+        "guesses scored in the last 30 days")
+    # 2. Conversion accuracy: transcript cost turned into points against the meter.
+    conv = [abs(r["conversion_error"]) for r in checks
+            if r.get("conversion_error") is not None and not r.get("small") and not r.get("reset_crossed")]
+    try:
+        real = json.load(open(REAL_CAL))
+    except (OSError, ValueError):
+        real = {}
+    blk = real.get("median_block_error")
+    best = min([x for x in (_median(conv), blk) if x is not None], default=None)
+    add("Conversion accuracy", None if best is None else "%d%% (back-checks %s over %d runs; blocks %s)" % (
+        round(100 * best), "%d%%" % round(100 * _median(conv)) if conv else "none", len(conv),
+        "%d%%" % round(100 * blk) if blk is not None else "not fitted yet"),
+        "within 15%", bool(best is not None and best <= 0.15),
+        "the better of the back-checks and the real-work fit")
+    # 3. Coverage: of the points the meter moved in Code-only windows, the share the transcripts and
+    # headless logs explain with the figure estimate now uses.
+    ticks = [t for t in _rows(TICKS) if parse_t(t["end"]).timestamp() >= week]
+    code = [t for t in ticks if not t.get("no_code") and not t.get("surfaces")]
+    moved = sum(t["points"] for t in code)
+    expl = 0.0
+    for t in code:
+        for mk, usd in t["usd_by_model"].items():
+            c = load_calibration().get(mk.replace(" fast", "")) or {}
+            f = _real_factor(mk.replace(" fast", "")) or 1.0
+            expl += usd * c.get("points_per_usd", 0) * f
+    cov = expl / moved if moved else None
+    add("Coverage", None if cov is None else "%d%% of %d points" % (round(100 * cov), moved),
+        "90% to 110% over a week", bool(cov is not None and 0.9 <= cov <= 1.1),
+        "Code-only meter moves in the last 7 days")
+    away = sum(t["points"] for t in ticks if t.get("no_code"))
+    # 4. Data volume: usable meter-move intervals in the last week.
+    usable = [t for t in code if t["usd"] > 0 and t["lag_seconds"] <= 900 and not t.get("unpriced")]
+    add("Data volume", "%d intervals" % len(usable), "50 a week", len(usable) >= 50,
+        "%d points moved with no Claude Code spend (chat, voice, phone)" % away)
+    # 5. Reading uptime: active 5-minute periods with a meter reading in the same or next period.
+    times, texts = _reply_times(week)
+    readings = set(int(parse_t(r["t"]).timestamp() // 300) for r in meter_readings()
+                   if parse_t(r["t"]).timestamp() >= week)
+    log_start = min((parse_t(r["t"]).timestamp() for r in meter_readings()), default=t_now)
+    active = set(int(t // 300) for t in times if t >= log_start)
+    covered = [b for b in active if b in readings or b + 1 in readings]
+    up = len(covered) / len(active) if active else None
+    add("Reading uptime", None if up is None else "%d%% of %d active periods" % (round(100 * up), len(active)),
+        "95%", bool(up is not None and up >= 0.95), "since the meter log began, last 7 days at most")
+    # 6. Freshness: age of each model's newest calibration.
+    ages = {}
+    for m, c in load_calibration().items():
+        try:
+            ages[m] = int((t_now - datetime.fromisoformat(c["date"]).replace(tzinfo=timezone.utc).timestamp()) // 86400)
+        except (KeyError, ValueError):
+            pass
+    oldest = max(ages.values()) if ages else None
+    add("Freshness", None if oldest is None else "oldest %d days (%s)" % (
+        oldest, ", ".join("%s %d" % (m.replace("claude-", ""), d) for m, d in sorted(ages.items()))),
+        "28 days at most", bool(oldest is not None and oldest <= 28), "per model")
+    # 7. Guess logging rate: session-percent figures Claude gave in the last 30 days, against guesses logged.
+    _, texts30 = _reply_times(month)
+    said = set()
+    for t, txt in texts30:
+        if GUESS_TEXT.search(txt):
+            said.add(int(t // 600))  # one estimate per 10 minutes, so a repeated figure counts once
+    logged = [g for g in _rows(PREDICTIONS) if parse_t(g["t"]).timestamp() >= month]
+    rate = min(1.0, len(logged) / len(said)) if said else None
+    add("Guess logging rate", None if rate is None else "%d%% (%d logged, %d given)" % (
+        round(100 * rate), len(logged), len(said)), "80%", bool(rate is not None and rate >= 0.8),
+        "rough: finds figures like \"6% of a 5-hour session\" in Claude's replies")
+    # Cost limit: what the poller spent in the last day.
+    hk = (load_calibration().get("claude-haiku-5-5") or {}).get("points_per_usd", 2.52)
+    spent = sum((r.get("poll_cost_usd") or 0) for r in meter_readings() if parse_t(r["t"]).timestamp() >= day)
+    add("Cost of measuring", "%.2f points a day" % (spent * hk), "0.5 at most", spent * hk <= 0.5,
+        "poller only; the Sunday drift run is extra")
+
+    met = sum(1 for r in res if r["met"])
+    print("Session meter KPIs, %s: %d of %d met\n" % (now()[:16].replace("T", " "), met, len(res)))
+    for r in res:
+        print("%-20s %-4s %-48s target %s" % (r["kpi"], "met" if r["met"] else "no", r["value"] or "no data yet",
+                                              r["target"]))
+    with open(KPI_LOG, "a") as f:
+        f.write(json.dumps({"t": now(), "met": met, "of": len(res), "kpis": res}) + "\n")
+    return 0
+
+
 # ── quiet: pause other Claude Code sessions for the measurement ─────────────────────────────
 
 import re
@@ -1486,6 +1664,8 @@ def main():
     s.add_argument("--block", type=int, default=5, help="points per block (single ticks are noisy)")
     s.add_argument("--max-lag", type=int, default=900, help="drop ticks whose readings were further apart (seconds)")
     s.set_defaults(f=cmd_fitreal)
+    s = sub.add_parser("kpi", help="the release KPIs against their targets, one report")
+    s.set_defaults(f=cmd_kpi)
     s = sub.add_parser("accuracy", help="summary of all checks")
     s.add_argument("--last", type=int, default=10); s.set_defaults(f=cmd_accuracy)
     a = ap.parse_args()
