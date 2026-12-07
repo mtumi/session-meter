@@ -10,10 +10,11 @@ Nobody publishes how one becomes the other, the answer can differ by plan and by
 
 ## What it does
 
-- Measures how much work one point of your 5-hour session is worth on the model you're using, by running small test jobs and watching the live meter move up a point. Each model gets its own figure, so run it once for each model you use.
-- Saves that figure, so Claude can tell you what a job will cost in percent of your session, alongside its usual estimate in tokens or time.
-- Takes about 2 points of your meter and a few minutes.
-- One Python script, standard library only.
+- Tells you what a piece of work costs in percent of your 5-hour session, alongside Claude's usual estimate in tokens or time. Each model gets its own figure.
+- Learns that figure from your real work. A status line and a small background poller keep a log of the meter, and each night it prices every move of the meter from your session transcripts.
+- Checks itself. Estimates can be logged before the work and scored after, and eight KPIs show how close it is getting (see "Measuring how well it works").
+- A one-off test run gives a starting figure before there is any real-work data. It takes a few minutes and about 2 points of your meter.
+- One Python script and three small helpers, standard library only.
 
 ## Install
 
@@ -48,7 +49,46 @@ Copy this folder to `~/.claude/skills/session-meter`, or ask Claude Code to do i
 cp -R session-meter ~/.claude/skills/session-meter
 ```
 
-Then ask Claude to run the session-meter skill.
+Then turn on background measuring (next step). If you also want a starting figure right away, ask Claude to run the session-meter skill.
+
+**Turn on background measuring (recommended, Mac and Linux)**
+
+This is what ties the figure to your real work. It has three parts, and you can turn on any of them:
+
+- `statusline`: Claude Code's status line logs each meter reading, for free. Terminal sessions only; the desktop app shows no status line. A status line you already have keeps running, and its output is shown first.
+- `poller`: one tiny Haiku call reads the meter every 5 minutes while a Claude Code session is active, every 15 minutes otherwise. About $0.0002 a reading; in testing it came to about 0.02 points of the meter a day.
+- `nightly`: at 4:30 AM, scores the day's meter moves against your transcripts, refits, and writes the KPI page. It runs on your computer and uses no tokens.
+
+It takes two steps. First, write the files:
+
+```bash
+python3 ~/.claude/skills/session-meter/scripts/install.py all
+```
+
+The status line starts with your next terminal session. The poller and the nightly job don't run until you do the second step: run each command the installer printed. On a Mac they are:
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.session-meter.poll.plist
+```
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.session-meter.nightly.plist
+```
+
+On Linux the installer prints two crontab lines instead; add them with `crontab -e`. Windows isn't supported for the poller or the nightly job yet.
+
+To check that it's running on a Mac, both `com.session-meter.poll` and `com.session-meter.nightly` should show up here:
+
+```bash
+launchctl list | grep session-meter
+```
+
+After a few minutes of using Claude Code, the meter log should have new lines:
+
+```bash
+tail -3 ~/.claude/skills/session-meter/runs/meter_log.jsonl
+```
+
 
 **The prompt guard (optional, Mac and Linux)**
 
@@ -71,21 +111,53 @@ Some sessions must never be paused, such as one that relays messages or re-arms 
 
 A listed session is never paused and its prompts are never held. Pausing works on processes, so the guard notes the process of a listed session each time it takes a prompt; a listed session that hasn't taken a prompt since you added it may still be paused once (it restarts with the others when the check ends).
 
-**Background measuring (optional, Mac and Linux)**
+## Using it
 
-A one-off run measures the meter under a test load. To see how that holds up on your real work, three optional parts keep measuring in the background. Turn on any of them with `scripts/install.py`; it writes the files and prints the command that switches each one on, and loads nothing by itself:
+**Estimates in percent.** Ask Claude something like "how much of my session will this take?" and it uses the skill. To get a percent with every estimate, in every conversation, add this line to `~/.claude/CLAUDE.md` (the skill offers to after its first run):
 
-```bash
-python3 ~/.claude/skills/session-meter/scripts/install.py all
+```
+Whenever you estimate how big or costly a piece of work is (in tokens, time, dollars or number of calls), also give a rough percent of the 5-hour session, from the latest session-meter calibration (`python3 ~/.claude/skills/session-meter/scripts/session_meter.py estimate --model <model> --cost-usd <dollars>`). Use the figure for the model doing the work; if that model isn't measured, say so. Say it is rough when the work differs from what was measured. Log each such estimate before the work with `python3 ~/.claude/skills/session-meter/scripts/session_meter.py guess --label "<what>" --points <N> --five-hour <meter now>`.
 ```
 
-- `statusline`: Claude Code's status line logs each meter reading, for free. Terminal sessions only; the desktop app shows no status line. A status line you already have keeps running, and its output is shown first.
-- `poller`: one tiny Haiku call reads the meter every 5 minutes while a Claude Code session is active, every 15 minutes otherwise. About $0.0002 a reading, which has not moved the meter in testing.
-- `nightly`: at 4:30 AM, scores the day's meter moves against your transcripts, refits, and writes the KPI page (see "Measuring how well it works").
+The last sentence is what lets the estimates be scored. Without it, Claude rarely logs them.
+
+**Checking an estimate.** Log it before the work, with the meter's current percent (from the usage page on claude.ai, or the newest line of the meter log):
+
+```bash
+python3 ~/.claude/skills/session-meter/scripts/session_meter.py guess --label "refactor" --points 3 --five-hour 40
+```
+
+After the work, give the meter's percent again:
+
+```bash
+python3 ~/.claude/skills/session-meter/scripts/session_meter.py check --label "refactor" --five-hour-end 44
+```
+
+It lists every session that ran in that window with its share of the meter's move, and prints how far off the estimate was. `accuracy` summarizes all the checks so far.
+
+**Seeing how well it's doing.** The nightly job does this for you. To see it now:
+
+```bash
+python3 ~/.claude/skills/session-meter/scripts/session_meter.py kpi
+```
+
+That prints the eight KPIs against their targets. `page` writes the chart page to `runs/kpi.html`, and `nightly` runs the whole nightly pass by hand.
+
+**Turning it off.** On a Mac:
+
+```bash
+launchctl bootout gui/$(id -u)/com.session-meter.poll
+```
+
+```bash
+launchctl bootout gui/$(id -u)/com.session-meter.nightly
+```
+
+On Linux, remove the two lines with `crontab -e`. For the status line, the installer saved your old settings beside `~/.claude/settings.json` as `settings.json.bak-session-meter-<date>`; put that file back, or remove the `statusLine` entry.
 
 ## Questions
 
-**Does it use my meter?** Yes. That is the point. A run uses about 2 points: up to one point to reach the starting gun, then one point measured. Once 3 points are used it starts no new jobs; the few already running finish, a small fraction of a point.
+**Does it use my meter?** A test run does: about 2 points, up to one to reach the starting gun and then one measured. Once 3 points are used it starts no new jobs; the few already running finish, a small fraction of a point. Background measuring barely does: the poller came to about 0.02 points a day in testing, and the nightly job uses no tokens.
 
 **Do I need to run it for each model I use (Sonnet, Opus and so on)?** Yes. Each model uses the meter at a different rate, so a figure measured on one doesn't apply to another. The skill keeps a separate figure for each.
 
@@ -155,6 +227,11 @@ The earlier releases had no measure of success. This one has eight, checked ever
 The first readings, on 2026-12-06, met 3 of 8. The headless calibration overstated real agent work by about half (median 53% over four runs), which is what the per-tick fit is for.
 
 ## Changes
+
+**v0.3.1, 2026-12-07**
+
+- README: setup for background measuring with the second step spelled out and a check that it's running; a new "Using it" section (estimates in percent, checking an estimate, the KPI report, turning it off); the opening describes how it works now.
+- The suggested CLAUDE.md line now also logs each estimate with `guess`, so estimates can be scored.
 
 **v0.3.0, 2026-12-06**
 
