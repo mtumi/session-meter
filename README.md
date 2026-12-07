@@ -57,7 +57,7 @@ This is what ties the figure to your real work. It has three parts, and you can 
 
 - `statusline`: Claude Code's status line logs each meter reading, for free. Terminal sessions only; the desktop app shows no status line. A status line you already have keeps running, and its output is shown first.
 - `poller`: one tiny Haiku call reads the meter every 5 minutes while a Claude Code session is active, every 15 minutes otherwise. About $0.0002 a reading; in testing it came to about 0.02 points of the meter a day.
-- `nightly`: at 4:30 AM, scores the day's meter moves against your transcripts, refits, and writes the KPI page. It runs on your computer and uses no tokens.
+- `nightly`: at 4:30 AM, scores the day's meter moves and your logged estimates against your transcripts, refits, and writes the KPI page. It runs on your computer and uses no tokens.
 
 It takes two steps. First, write the files:
 
@@ -121,13 +121,15 @@ Whenever you estimate how big or costly a piece of work is (in tokens, time, dol
 
 The last sentence is what lets the estimates be scored. Without it, Claude rarely logs them.
 
-**Checking an estimate.** Log it before the work, with the meter's current percent (from the usage page on claude.ai, or the newest line of the meter log):
+**Checking an estimate.** Log it before the work:
 
 ```bash
-python3 ~/.claude/skills/session-meter/scripts/session_meter.py guess --label "refactor" --points 3 --five-hour 40
+python3 ~/.claude/skills/session-meter/scripts/session_meter.py guess --label "refactor" --points 3
 ```
 
-After the work, give the meter's percent again:
+Run from inside Claude Code, it records which session is doing the work and the meter's latest reading from the background log (pass `--five-hour 40` if background measuring is off). The nightly job then scores every logged estimate by itself: the work runs from the guess until that session's next guess, its first 20-minute pause, or 6 hours. It shares the meter's move out among the sessions that ran, or, when the move is too small to read, uses the session's own transcript. To score them now, `autocheck` (add `--dry-run` to look without saving).
+
+To check one by hand right after the work, give the meter's percent again:
 
 ```bash
 python3 ~/.claude/skills/session-meter/scripts/session_meter.py check --label "refactor" --five-hour-end 44
@@ -227,6 +229,11 @@ The earlier releases had no measure of success. This one has eight, checked ever
 The first readings, on 2026-12-06, met 3 of 8. The headless calibration overstated real agent work by about half (median 53% over four runs), which is what the per-tick fit is for.
 
 ## Changes
+
+**v0.3.2, 2026-12-07**
+
+- Logged estimates are now scored by the nightly job (`autocheck`), so the estimate-accuracy KPI fills in without a manual `check`.
+- `guess` fills in the session from Claude Code and the meter from the background log when they aren't given.
 
 **v0.3.1, 2026-12-07**
 

@@ -18,6 +18,7 @@ Subcommands (all write to one records file per run, runs/<run>.jsonl):
   window       points and dollars per session between two times (who else was running)
   guess        log a guess before the work
   check        after the work: the meter's move, each session's share, the guess's error
+  autocheck    score every logged guess not yet checked (run by nightly)
   backcheck    check every run in a log that recorded meter start and end
   accuracy     summary of all checks
   kpi          the release KPIs against their targets
@@ -444,14 +445,104 @@ def cmd_window(a):
     return 0
 
 
+def latest_meter(max_age=600):
+    """The newest reading in the background meter log, if it is recent enough to trust."""
+    rows = meter_readings()
+    if rows and time.time() - parse_t(rows[-1]["t"]).timestamp() <= max_age:
+        return rows[-1]["five_hour"]
+    return None
+
+
 def cmd_guess(a):
-    """Log a guess before the work, so it can be checked afterwards."""
-    rec = {"label": a.label, "t": now(), "points": a.points, "model": a.model, "session": a.session,
-           "five_hour_start": a.five_hour, "note": a.note}
+    """Log a guess before the work, so it can be checked afterwards. The session defaults to the
+    Claude Code session running the command, and the meter to the latest background reading."""
+    session = a.session or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    five = a.five_hour if a.five_hour is not None else latest_meter()
+    rec = {"label": a.label, "t": now(), "points": a.points, "model": a.model, "session": session,
+           "five_hour_start": five, "note": a.note}
     with open(PREDICTIONS, "a") as f:
         f.write(json.dumps(rec) + "\n")
     print("Logged guess %r: %.1f points%s." % (a.label, a.points,
-          ", meter at %s%%" % a.five_hour if a.five_hour is not None else ""))
+          ", meter at %s%%" % five if five is not None else ""))
+    return 0
+
+
+IDLE_GAP = 20 * 60      # a pause this long in the session ends the work being scored
+MAX_WORK = 6 * 3600     # never score more than this after a guess
+
+
+def _session_reply_times(session):
+    """Reply times (epoch seconds) of one Claude Code session, from its transcript."""
+    out = []
+    for fp in glob.glob(os.path.expanduser("~/.claude/projects/*/%s*.jsonl" % session)):
+        for line in open(fp):
+            if '"assistant"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+                if d.get("type") == "assistant":
+                    out.append(parse_t(d["timestamp"]).timestamp())
+            except (ValueError, KeyError, TypeError):
+                continue
+    return sorted(out)
+
+
+def _meter_near(rows, ts, window=900):
+    """The meter reading closest to ts, within window seconds, else None."""
+    best = None
+    for r in rows:
+        d = abs(parse_t(r["t"]).timestamp() - ts)
+        if d <= window and (best is None or d < best[0]):
+            best = (d, r["five_hour"])
+    return best[1] if best else None
+
+
+def cmd_autocheck(a):
+    """Score every logged guess that has not been checked: the work runs from the guess to the
+    session's next guess, its first pause of 20 minutes, or 6 hours, whichever comes first."""
+    guesses = _rows(PREDICTIONS)
+    done = set(r.get("label") for r in _rows(CHECKS))
+    meter = meter_readings()
+    t_now = time.time()
+    n = 0
+    for i, g in enumerate(guesses):
+        if g.get("label") in done or not g.get("session"):
+            continue
+        t0 = parse_t(g["t"]).timestamp()
+        if t_now - t0 > 30 * 86400:
+            continue
+        end = t0 + MAX_WORK
+        for h in guesses[i + 1:]:
+            if h.get("session") == g["session"]:
+                end = min(end, parse_t(h["t"]).timestamp())
+                break
+        times = [t for t in _session_reply_times(g["session"]) if t >= t0]
+        last = t0
+        for t in times:
+            if t > end or t - last >= IDLE_GAP:
+                break
+            last = t
+        if last - t0 < 60 or t_now - last < a.min_age:
+            continue  # no work yet, or the session may still be on it
+        end = last
+        since = datetime.fromtimestamp(t0, timezone.utc).isoformat(timespec="seconds")
+        until = datetime.fromtimestamp(end, timezone.utc).isoformat(timespec="seconds")
+        m0 = g.get("five_hour_start")
+        if m0 is None:
+            m0 = _meter_near(meter, t0)
+        m1 = _meter_near(meter, end)
+        unknown = m0 is None or m1 is None or m1 < m0
+        if unknown:  # no usable meter move: score against the session's own transcript
+            m0 = m1 = 0
+        rec, rows = check_window(g["label"], since, until, m0, m1, g["session"], g["points"], "autocheck")
+        rec["meter_unknown"] = unknown
+        report_check(rec, rows)
+        print()
+        if not a.dry_run:
+            with open(CHECKS, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+        n += 1
+    print("%d guesses %s." % (n, "would be scored (dry run)" if a.dry_run else "scored"))
     return 0
 
 
@@ -1074,6 +1165,7 @@ def cmd_nightly(a):
         if b.get("path"):
             ns = argparse.Namespace(log=b["path"], prefix=b.get("prefix", "log"), session=None, redo=False)
             steps.append(("backcheck " + b.get("prefix", "log"), lambda ns=ns: cmd_backcheck(ns)))
+    steps.append(("autocheck", lambda: cmd_autocheck(argparse.Namespace(dry_run=False, min_age=3600))))
     steps += [("fitreal", lambda: cmd_fitreal(argparse.Namespace(block=5, max_lag=900))),
               ("kpi", lambda: cmd_kpi(a)), ("page", lambda: cmd_page(argparse.Namespace(out=None)))]
     for name, f in steps:
@@ -1787,6 +1879,10 @@ def main():
     s.add_argument("--five-hour", type=float, help="the meter now, if known")
     s.add_argument("--session", help="session doing the work (id or words from its first prompt)")
     s.add_argument("--model"); s.add_argument("--note"); s.set_defaults(f=cmd_guess)
+    s = sub.add_parser("autocheck", help="score every logged guess not yet checked (the nightly pass runs this)")
+    s.add_argument("--dry-run", action="store_true", help="show the scores without saving them")
+    s.add_argument("--min-age", type=int, default=3600, help="skip work that ended less than this many seconds ago")
+    s.set_defaults(f=cmd_autocheck)
     s = sub.add_parser("check", help="after the work: meter move vs what each session used, and the guess's error")
     s.add_argument("--label"); s.add_argument("--since"); s.add_argument("--until")
     s.add_argument("--five-hour-start", type=float); s.add_argument("--five-hour-end", type=float, required=True)
@@ -1803,7 +1899,7 @@ def main():
     s.set_defaults(f=cmd_fitreal)
     s = sub.add_parser("kpi", help="the release KPIs against their targets, one report")
     s.set_defaults(f=cmd_kpi)
-    s = sub.add_parser("nightly", help="ticks, back-checks, fitreal, kpi and the KPI page, in one go")
+    s = sub.add_parser("nightly", help="ticks, back-checks, guess scoring, fitreal, kpi and the KPI page, in one go")
     s.set_defaults(f=cmd_nightly)
     s = sub.add_parser("page", help="write the KPI page (runs/kpi.html)")
     s.add_argument("--out", help="where to write it (default runs/kpi.html)")
